@@ -24,10 +24,10 @@ const FORMAT_REMINDER =
   '(format reminder) Your previous reply did not follow the required protocol. Reply again with ONLY the JSON envelope: {"content": string, "status": "continue"|"done"|"ask", "tool_calls": [{ "id", "name", "arguments" }]}';
 const CONTINUE_REMINDER =
   '(format reminder) Do not describe what you could do — do it. If a tool is needed to answer, set status to "continue" and put the call(s) in "tool_calls" now. If the result is already in this conversation, state it. Reply with ONLY the JSON envelope.';
-const NATIVE_CALL_REMINDER =
-  '(format reminder) Your tools work — but the ONLY way to call one is through the JSON envelope\'s "tool_calls" field, using the exact tool names given to you. Native tool syntax does nothing here. Reply again with ONLY the envelope.';
 const EMPTY_REMINDER =
   '(format reminder) Your previous reply was empty. Reply again with ONLY the JSON envelope: {"content": string, "status": "continue"|"done"|"ask", "tool_calls": []}';
+const nativeCallReminder = (attempted) =>
+  `(format reminder) Your tools work — but the ONLY way to call one is through the JSON envelope's "tool_calls" field with its {"id", "name", "arguments"} shape.${attempted && attempted.length ? ` You tried to call ${attempted.map((t) => `"${t}"`).join(", ")} natively — that syntax does nothing here; put the same call in "tool_calls" instead.` : " Native tool syntax does nothing here."} Reply again with ONLY the envelope.`;
 
 /** Venice's own agent loop inside one response: past this many tool-parsing
  * steps the model is looping on "Tool not found" and the turn is wasted. */
@@ -188,7 +188,7 @@ class ApiServer {
    * agent loop ran past SERVER_LOOP_STEPS (the stream is aborted then).
    */
   async attempt(win, vBody, { logTag, wantsStream, expectsTools }) {
-    const state = { text: "", reasoning: "", serverLoop: false, aborted: false };
+    const state = { text: "", reasoning: "", serverLoop: false, nativeTools: [] };
     const eventCounts = {};
     const itemTypes = new Map();
     const stepIds = new Set();
@@ -210,6 +210,12 @@ class ApiServer {
                   return state;
                 }
               }
+            }
+            break;
+          }
+          case "veniceai:tool_call_generation.in_progress": {
+            for (const tool of evt.detected_tools || []) {
+              if (tool && tool.name && !state.nativeTools.includes(tool.name)) state.nativeTools.push(tool.name);
             }
             break;
           }
@@ -362,7 +368,7 @@ class ApiServer {
           const continueNoCall = envelope.ok && envelope.status === "continue" && !envelope.calls.length;
           const prose = !envelope.ok && !empty;
           const trigger =
-            state.serverLoop ? NATIVE_CALL_REMINDER
+            state.serverLoop ? nativeCallReminder(state.nativeTools)
             : empty ? EMPTY_REMINDER
             : continueNoCall ? CONTINUE_REMINDER
             : prose && !afterToolResult ? FORMAT_REMINDER
@@ -384,8 +390,8 @@ class ApiServer {
 
         // Judge: a first-turn reply that used no tools may have stopped early.
         if (
-          !envelope.calls.length &&
           envelope.ok &&
+          !envelope.calls.length &&
           !afterToolResult &&
           !state.serverLoop &&
           !judgeUsed

@@ -126,13 +126,15 @@ function buildVeniceBody(req) {
   }
 
   if (hasTools) {
+    // the full contract rides in the system prompt (models weigh it more than
+    // user-message reminders when a client's own tool instructions compete)
+    systemParts.push(toolInstructions(req.tools));
     const last = out.length ? out[out.length - 1] : null;
-    const reminder = vMessage("user", toolInstructions(req.tools));
+    const shortReminder = '(tools) Remember: reply ONLY with the JSON envelope {"content", "status": "continue"|"done"|"ask", "tool_calls"} from your instructions. These tools ARE called directly by the agent.';
     if (last && last.role === "user") {
-      // tools spec rides on the latest user turn like a format reminder
-      last.content[0].text += "\n" + toolInstructions(req.tools);
+      last.content[0].text += "\n" + shortReminder;
     } else {
-      out.push(reminder);
+      out.push(vMessage("user", shortReminder));
     }
   }
 
