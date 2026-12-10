@@ -156,7 +156,7 @@ function buildVeniceBody(req) {
  * ------------------------------------------------------------------ */
 
 /** Scan text for balanced top-level JSON objects (string-aware). */
-function* jsonObjects(text) {
+function* jsonSpans(text) {
   let depth = 0;
   let start = -1;
   let inStr = false;
@@ -180,11 +180,15 @@ function* jsonObjects(text) {
       if (depth > 0) {
         depth--;
         if (depth === 0 && start >= 0) {
-          yield text.slice(start, i + 1);
+          yield { start, end: i + 1, text: text.slice(start, i + 1) };
           start = -1;
         }
       }
     }
+  }
+  // unclosed object at the end of the text: try to salvage it
+  if (start >= 0 && text.slice(start).includes("tool_calls")) {
+    yield { start, end: text.length, text: text.slice(start) };
   }
 }
 
@@ -206,40 +210,86 @@ function tryParse(candidates) {
   return null;
 }
 
-/**
- * Extract the tool envelope from a reply. Returns
- * { ok: true, content, calls } or { ok: false, text } when no valid envelope
- * was found (text is then the raw reply, usable as plain content).
- */
-function extractEnvelope(text) {
-  const objs = [...jsonObjects(text)];
-  const parsed = tryParse(objs.reverse());
-  if (
+function isEnvelopeShaped(parsed) {
+  return (
     parsed &&
     typeof parsed === "object" &&
     !Array.isArray(parsed) &&
     ("content" in parsed || "tool_calls" in parsed || "status" in parsed)
-  ) {
-    const calls = Array.isArray(parsed.tool_calls)
-      ? parsed.tool_calls
-          .filter((c) => c && (c.name || (c.function && c.function.name)))
-          .map((c, i) => ({
-            id: c.id || `call_${i}_${randomUUID().slice(0, 8)}`,
-            type: "function",
-            function: {
-              name: c.name || (c.function && c.function.name),
-              arguments: typeof c.arguments === "string" ? c.arguments : JSON.stringify(c.arguments != null ? c.arguments : (c.function && c.function.arguments) || {}),
-            },
-          }))
-      : [];
-    const content = typeof parsed.content === "string" ? parsed.content : parsed.content != null ? String(parsed.content) : "";
-    return { ok: true, content, calls, status: parsed.status || (calls.length ? "continue" : "done") };
+  );
+}
+
+function toEnvelope(parsed) {
+  const calls = Array.isArray(parsed.tool_calls)
+    ? parsed.tool_calls
+        .filter((c) => c && (c.name || (c.function && c.function.name)))
+        .map((c, i) => ({
+          id: c.id || `call_${i}_${randomUUID().slice(0, 8)}`,
+          type: "function",
+          function: {
+            name: c.name || (c.function && c.function.name),
+            arguments:
+              typeof c.arguments === "string"
+                ? c.arguments
+                : JSON.stringify(c.arguments != null ? c.arguments : (c.function && c.function.arguments) || {}),
+          },
+        }))
+    : [];
+  const content = typeof parsed.content === "string" ? parsed.content : parsed.content != null ? String(parsed.content) : "";
+  return { content, calls, status: parsed.status || (calls.length ? "continue" : "done") };
+}
+
+/**
+ * Extract the tool envelope from a reply. Models often emit several JSON
+ * objects (drafts, native-call attempts, the real envelope), so every balanced
+ * object is evaluated and the best envelope wins: the last one carrying
+ * tool_calls, else the last envelope-shaped one.
+ *
+ * Returns { ok: true, content, calls, status } or { ok: false, text } when no
+ * envelope was found (text is then the raw reply).
+ */
+function extractEnvelope(text) {
+  let lastEnv = null;
+  let lastWithCalls = null;
+  for (const span of jsonSpans(text)) {
+    const parsed = tryParse([span.text]);
+    if (!isEnvelopeShaped(parsed)) continue;
+    const env = toEnvelope(parsed);
+    lastEnv = env;
+    if (env.calls.length) lastWithCalls = env;
   }
+  if (lastWithCalls) return { ok: true, ...lastWithCalls };
+  if (lastEnv) return { ok: true, ...lastEnv };
   return { ok: false, text };
+}
+
+/**
+ * Best-effort cleanup for replies that parsed to no envelope: never let tool
+ * markup reach the user. Envelope JSON collapses to its content field,
+ * fenced blocks and native tool-call syntax are removed.
+ */
+function sanitizeReplyText(text) {
+  let out = "";
+  let idx = 0;
+  for (const span of jsonSpans(text)) {
+    const parsed = tryParse([span.text]);
+    if (isEnvelopeShaped(parsed)) {
+      out += text.slice(idx, span.start);
+      const env = toEnvelope(parsed);
+      if (env.content) out += env.content;
+      idx = span.end;
+    }
+  }
+  out += text.slice(idx);
+  return out
+    .replace(/<tool_call[\s\S]*?<\/tool_call>/gi, "")
+    .replace(/```(?:json|tool|function)?\s*\n?[\s\S]*?"tool_calls"[\s\S]*?```/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 /* ------------------------------------------------------------------ *
  * Venice SSE -> event normalization helpers
  * ------------------------------------------------------------------ */
 
-module.exports = { buildVeniceBody, extractEnvelope, approxTokens, textOfContent, vMessage };
+module.exports = { buildVeniceBody, extractEnvelope, sanitizeReplyText, approxTokens, textOfContent, vMessage };

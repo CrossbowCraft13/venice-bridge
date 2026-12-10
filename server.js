@@ -10,7 +10,7 @@
  */
 const http = require("http");
 const { runChat, handleEventPost } = require("./upstream");
-const { buildVeniceBody, extractEnvelope, vMessage } = require("./translate");
+const { buildVeniceBody, extractEnvelope, sanitizeReplyText } = require("./translate");
 const { MODELS, DEFAULT_MODEL, resolveModelId } = require("./models");
 
 const HOST = "127.0.0.1";
@@ -433,7 +433,7 @@ class ApiServer {
             });
             this.sseChunk(res, this.openAiChunk(id, logTag, {}, "tool_calls", { usage }));
           } else {
-            const content = envelope.ok ? envelope.content : state.text;
+            const content = envelope.ok ? envelope.content : sanitizeReplyText(state.text);
             this.sseChunk(res, this.openAiChunk(id, logTag, { reasoning_content: state.reasoning || undefined, content }, null));
             this.sseChunk(res, this.openAiChunk(id, logTag, {}, "stop", { usage }));
           }
@@ -449,7 +449,7 @@ class ApiServer {
           message = { role: "assistant", content: envelope.content || null, tool_calls: envelope.calls.map((c) => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments } })) };
           finish = "tool_calls";
         } else {
-          message = { role: "assistant", content: envelope.ok ? envelope.content : state.text };
+          message = { role: "assistant", content: envelope.ok ? envelope.content : sanitizeReplyText(state.text) };
           finish = "stop";
         }
         if (state.reasoning) message.reasoning_content = state.reasoning;
