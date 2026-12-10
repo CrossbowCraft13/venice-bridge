@@ -24,6 +24,7 @@
   let attestation = null;
   let cachedToken = null;
   let tokenFlight = null;
+  const controllers = new Map(); // jobId -> AbortController for in-flight chats
   const CLERK_QS = "?__clerk_api_version=2026-05-12&_clerk_js_version=6.39.0";
 
   /** Mint a fresh ~60s Clerk session JWT from the page (same-site cookies included). */
@@ -123,6 +124,16 @@
    * server as ndjson, resolves to { ok, status, error? } when finished.
    */
   async function chat(job) {
+    const ac = new AbortController();
+    controllers.set(job.id, ac);
+    try {
+      return await runChatInner(job, ac);
+    } finally {
+      controllers.delete(job.id);
+    }
+  }
+
+  async function runChatInner(job, ac) {
     // Events are batched into string-body POSTs: ReadableStream request bodies
     // from the HTTPS page to the local server fail, plain bodies work.
     const eventUrl = "http://127.0.0.1:" + CFG.port + "/__bridge/event?id=" + encodeURIComponent(job.id);
@@ -171,6 +182,7 @@
         method: "POST",
         headers,
         body: JSON.stringify(job.body),
+        signal: ac.signal,
       });
 
       if (!res.ok) {
@@ -249,12 +261,28 @@
       await drain();
       return { ok: true, status: res.status, bytes };
     } catch (err) {
+      if (ac.signal.aborted) {
+        // deliberate abort (spinning server tool loop) — not an error
+        post({ type: "__end" });
+        await drain();
+        return { ok: false, aborted: true };
+      }
       const msg = String((err && err.message) || err);
       const status = /signed-out/i.test(msg) ? 401 : 502;
       post({ type: "__error", status, error: msg });
       await drain();
       return { ok: false, status, error: msg };
     }
+  }
+
+  /** Cancel an in-flight upstream chat (stops Venice's spinning tool loop). */
+  function abortJob(id) {
+    const ac = controllers.get(id);
+    if (ac) {
+      ac.abort();
+      return true;
+    }
+    return false;
   }
 
   async function auth() {
@@ -300,5 +328,5 @@
     };
   }
 
-  window.__veniceBridge = { chat, auth, models, pageState, CFG };
+  window.__veniceBridge = { chat, auth, models, pageState, abortJob, CFG };
 })();

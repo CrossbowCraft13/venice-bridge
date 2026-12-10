@@ -240,4 +240,4 @@ function extractEnvelope(text) {
  * Venice SSE -> event normalization helpers
  * ------------------------------------------------------------------ */
 
-module.exports = { buildVeniceBody, extractEnvelope, approxTokens, textOfContent };
+module.exports = { buildVeniceBody, extractEnvelope, approxTokens, textOfContent, vMessage };

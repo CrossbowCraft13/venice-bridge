@@ -10,7 +10,7 @@
  */
 const http = require("http");
 const { runChat, handleEventPost } = require("./upstream");
-const { buildVeniceBody, extractEnvelope } = require("./translate");
+const { buildVeniceBody, extractEnvelope, vMessage } = require("./translate");
 const { MODELS, DEFAULT_MODEL, resolveModelId } = require("./models");
 
 const HOST = "127.0.0.1";
@@ -19,6 +19,39 @@ const CORS = {
   "access-control-allow-methods": "GET, POST, OPTIONS",
   "access-control-allow-headers": "*",
 };
+
+const FORMAT_REMINDER =
+  '(format reminder) Your previous reply did not follow the required protocol. Reply again with ONLY the JSON envelope: {"content": string, "status": "continue"|"done"|"ask", "tool_calls": [{ "id", "name", "arguments" }]}';
+const CONTINUE_REMINDER =
+  '(format reminder) Do not describe what you could do — do it. If a tool is needed to answer, set status to "continue" and put the call(s) in "tool_calls" now. If the result is already in this conversation, state it. Reply with ONLY the JSON envelope.';
+const NATIVE_CALL_REMINDER =
+  '(format reminder) Your tools work — but the ONLY way to call one is through the JSON envelope\'s "tool_calls" field, using the exact tool names given to you. Native tool syntax does nothing here. Reply again with ONLY the envelope.';
+const EMPTY_REMINDER =
+  '(format reminder) Your previous reply was empty. Reply again with ONLY the JSON envelope: {"content": string, "status": "continue"|"done"|"ask", "tool_calls": []}';
+
+/** Venice's own agent loop inside one response: past this many tool-parsing
+ * steps the model is looping on "Tool not found" and the turn is wasted. */
+const SERVER_LOOP_STEPS = 3;
+
+const JUDGE_MODEL = process.env.VENICE_BRIDGE_JUDGE_MODEL || "qwen3-5-35b-a3b";
+const JUDGE_TIMEOUT_MS = Number(process.env.VENICE_BRIDGE_JUDGE_TIMEOUT || 45_000);
+const JUDGE_PROMPT = (request, reply) =>
+  [
+    "Decide whether an AI assistant's reply completed the user's request. The assistant has tools available but used none in this reply.",
+    "",
+    "User request:",
+    request,
+    "",
+    "Assistant reply:",
+    reply,
+    "",
+    "Verdicts:",
+    '- finished: the reply contains the actual result the user asked for',
+    "- needs_user: the reply asks the user a question only they can answer",
+    "- stopped_early: the reply describes intent, plans ahead, or says what it could do, instead of providing the result",
+    "",
+    "Answer with exactly one word: finished, needs_user, or stopped_early.",
+  ].join("\n");
 
 class ApiServer {
   /**
@@ -46,11 +79,7 @@ class ApiServer {
   }
 
   send(res, status, body, extra) {
-    res.writeHead(status, {
-      "content-type": "application/json",
-      ...CORS,
-      ...(extra || {}),
-    });
+    res.writeHead(status, { "content-type": "application/json", ...CORS, ...(extra || {}) });
     res.end(JSON.stringify(body));
   }
 
@@ -152,6 +181,124 @@ class ApiServer {
     this.send(res, status, { error: { message, type: type || "api_error", code: status } });
   }
 
+  /**
+   * One upstream generation. Streams deltas when they are safe to forward
+   * (never with tool emulation — the buffered text is parsed afterwards).
+   * Returns the collected state; sets state.serverLoop when Venice's own
+   * agent loop ran past SERVER_LOOP_STEPS (the stream is aborted then).
+   */
+  async attempt(win, vBody, { logTag, wantsStream, expectsTools }) {
+    const state = { text: "", reasoning: "", serverLoop: false, aborted: false };
+    const eventCounts = {};
+    const itemTypes = new Map();
+    const stepIds = new Set();
+    const { events, abort } = runChat(win, vBody);
+
+    try {
+      for await (const evt of events) {
+        eventCounts[evt.type || "?"] = (eventCounts[evt.type || "?"] || 0) + 1;
+        switch (evt.type) {
+          case "response.output_item.added": {
+            if (evt.item && evt.item.type) {
+              itemTypes.set(evt.output_index, evt.item.type);
+              if (evt.item.type === "veniceai:tool_call_generation" && evt.item.id) {
+                stepIds.add(evt.item.id);
+                if (stepIds.size > SERVER_LOOP_STEPS) {
+                  this.log(`~ ${logTag}: Venice's own tool loop is spinning (${stepIds.size} steps) — aborting and retrying`);
+                  state.serverLoop = true;
+                  abort();
+                  return state;
+                }
+              }
+            }
+            break;
+          }
+          case "response.output_text.delta": {
+            const delta = evt.delta || "";
+            if (itemTypes.get(evt.output_index) === "reasoning") {
+              state.reasoning += delta;
+              if (wantsStream && !expectsTools) this.sseChunk(res, this.openAiChunk("venice-" + Date.now(), logTag, { reasoning_content: delta }, null));
+            } else {
+              state.text += delta;
+              // with tool emulation the buffered text is parsed into an envelope
+              // after the stream, so raw deltas must not reach the client
+              if (wantsStream && !expectsTools) this.sseChunk(res, this.openAiChunk("venice-" + Date.now(), logTag, { content: delta }, null));
+            }
+            break;
+          }
+          case "response.reasoning_text.delta":
+          case "response.reasoning_summary_text.delta": {
+            const delta = evt.delta || "";
+            state.reasoning += delta;
+            if (wantsStream && !expectsTools) this.sseChunk(res, this.openAiChunk("venice-" + Date.now(), logTag, { reasoning_content: delta }, null));
+            break;
+          }
+          case "error":
+          case "response.failed": {
+            const msg = evt.message || (evt.response && evt.response.error && evt.response.error.message) || "Venice generation failed";
+            const err = new Error(msg);
+            err.upstream = true;
+            throw err;
+          }
+          case "response.incomplete":
+            throw Object.assign(new Error("Venice generation was incomplete"), { upstream: true });
+          case "__debug":
+            this.log(`  · ${logTag} debug: ${JSON.stringify(evt)}`);
+            break;
+          default:
+            break;
+        }
+      }
+    } finally {
+      if (state.serverLoop) abort();
+    }
+    if (!state.text && !state.reasoning) {
+      this.log(`~ ${logTag}: upstream returned no content events: ${JSON.stringify(eventCounts)}`);
+    }
+    return state;
+  }
+
+  /** The judge: a second model call deciding whether a no-tool-call reply may end the turn. */
+  async judge(win, userRequest, reply) {
+    const modelId = resolveModelId(JUDGE_MODEL) || DEFAULT_MODEL;
+    const body = {
+      modelId,
+      systemPrompt: { instructions: "" },
+      messages: [vMessage("user", JUDGE_PROMPT(userRequest, reply))],
+      tools: [],
+      clientTools: [],
+      reasoningMode: "disabled",
+    };
+    const run = runChat(win, body);
+    const runEvents = run.events;
+    try {
+      const run = runChat(win, body);
+      const result = await Promise.race([
+        (async () => {
+          let text = "";
+          for await (const evt of run.events) {
+            if (evt.type === "response.output_text.delta") text += evt.delta || "";
+            if (evt.type === "error" || evt.type === "response.failed") return null;
+          }
+          return text;
+        })(),
+        new Promise((r) => setTimeout(() => r(null), JUDGE_TIMEOUT_MS)),
+      ]);
+      const verdict = (result || "").toLowerCase();
+      if (verdict.includes("stopped_early")) return "stopped_early";
+      if (verdict.includes("needs_user")) return "needs_user";
+      if (verdict.includes("finished")) return "finished";
+      return null;
+    } catch (e) {
+      return null; // a judge failure never blocks the reply
+    } finally {
+      // abandoning the race must not leak the upstream job
+      try {
+        await runEvents.return(null);
+      } catch (e) {}
+    }
+  }
+
   async handleChat(req, res) {
     if (!this.checkAuth(req)) {
       return this.apiError(res, 401, "invalid API key (set VENICE_BRIDGE_KEY or clear it in the app)", "authentication_error");
@@ -192,85 +339,72 @@ class ApiServer {
       res.write(": connected\n\n");
     }
 
-    const attempt = async (vBody) => {
-      const state = { text: "", reasoning: "" };
-      const eventCounts = {};
-      const itemTypes = new Map(); // output_index -> item type ("message" | "reasoning" | …)
-      for await (const evt of runChat(win, vBody)) {
-        eventCounts[evt.type || "?"] = (eventCounts[evt.type || "?"] || 0) + 1;
-        switch (evt.type) {
-          case "response.output_item.added": {
-            if (evt.item && evt.item.type) itemTypes.set(evt.output_index, evt.item.type);
-            break;
-          }
-          case "response.output_text.delta": {
-            const delta = evt.delta || "";
-            if (itemTypes.get(evt.output_index) === "reasoning") {
-              state.reasoning += delta;
-              if (wantsStream && !expectsTools) this.sseChunk(res, this.openAiChunk("venice-" + Date.now(), logTag, { reasoning_content: delta }, null));
-            } else {
-              state.text += delta;
-              // with tool emulation the buffered text is parsed into an envelope
-              // after the stream, so raw deltas must not reach the client
-              if (wantsStream && !expectsTools) this.sseChunk(res, this.openAiChunk("venice-" + Date.now(), logTag, { content: delta }, null));
-            }
-            break;
-          }
-          case "response.reasoning_text.delta":
-          case "response.reasoning_summary_text.delta": {
-            const delta = evt.delta || "";
-            state.reasoning += delta;
-            if (wantsStream && !expectsTools) this.sseChunk(res, this.openAiChunk("venice-" + Date.now(), logTag, { reasoning_content: delta }, null));
-            break;
-          }
-          case "error":
-          case "response.failed": {
-            const msg = evt.message || (evt.response && evt.response.error && evt.response.error.message) || "Venice generation failed";
-            const err = new Error(msg);
-            err.upstream = true;
-            throw err;
-          }
-          case "response.incomplete":
-            throw Object.assign(new Error("Venice generation was incomplete"), { upstream: true });
-          case "__debug":
-            this.log(`  · ${logTag} debug: ${JSON.stringify(evt)}`);
-            break;
-          default:
-            break;
-        }
+    const lastMsg = openaiReq.messages[openaiReq.messages.length - 1];
+    const afterToolResult = !!lastMsg && lastMsg.role === "tool";
+    const lastUserText = (() => {
+      for (let i = openaiReq.messages.length - 1; i >= 0; i--) {
+        const m = openaiReq.messages[i];
+        if (m.role === "user") return typeof m.content === "string" ? m.content : JSON.stringify(m.content);
       }
-      if (!state.text && !state.reasoning) {
-        this.log(`~ ${logTag}: upstream returned no content events: ${JSON.stringify(eventCounts)}`);
-      }
-      return state;
-    };
+      return "";
+    })();
 
     try {
-      let state = await attempt(body);
+      let state = await this.attempt(win, body, { logTag, wantsStream, expectsTools });
+      let envelope = expectsTools ? extractEnvelope(state.text) : { ok: false, text: state.text };
+      let judgeUsed = false;
 
-      // Tool emulation: parse the envelope, retry once if the model misbehaved.
-      let envelope = { ok: false, text: state.text };
+      // Retry ladder for tool-emulated turns. Budget: 2 format retries, 1 judge retry.
       if (expectsTools) {
-        envelope = extractEnvelope(state.text);
-        const empty = !state.text.trim();
-        if ((!envelope.ok && !empty) || empty) {
-          this.log(`~ ${logTag}: envelope ${empty ? "empty" : "unparseable"}, retrying once with a reminder`);
+        let formatRetries = 0;
+        for (;;) {
+          const empty = !state.text.trim();
+          const continueNoCall = envelope.ok && envelope.status === "continue" && !envelope.calls.length;
+          const prose = !envelope.ok && !empty;
+          const trigger =
+            state.serverLoop ? NATIVE_CALL_REMINDER
+            : empty ? EMPTY_REMINDER
+            : continueNoCall ? CONTINUE_REMINDER
+            : prose && !afterToolResult ? FORMAT_REMINDER
+            : null;
+          if (!trigger || formatRetries >= 2) break;
+          formatRetries++;
+          this.log(`~ ${logTag}: retry ${formatRetries} (${state.serverLoop ? "server tool loop" : empty ? "empty reply" : continueNoCall ? "continue without calls" : "prose instead of envelope"})`);
           const retryBody = JSON.parse(JSON.stringify(body));
-          retryBody.messages.push({
-            id: `reminder-${Date.now()}`,
-            type: "message",
-            status: "completed",
-            role: "user",
-            content: [{
-              type: "output_text",
-              text: '(format reminder) Your previous reply did not follow the required JSON envelope. Reply again with ONLY the envelope: {"content": string, "status": "continue"|"done"|"ask", "tool_calls": [{ "id", "name", "arguments" }]}',
-              annotations: [],
-            }],
-          });
-          const retryState = await attempt(retryBody);
-          state.text = retryState.text || state.text;
-          state.reasoning = state.reasoning || retryState.reasoning;
-          envelope = extractEnvelope(state.text);
+          retryBody.messages.push(vMessage("user", trigger));
+          const retryState = await this.attempt(win, retryBody, { logTag, wantsStream, expectsTools });
+          const retryEnvelope = extractEnvelope(retryState.text);
+          // preferAnswer: a blank or invalid retry never replaces a real answer
+          if (retryState.text.trim() && (retryEnvelope.ok || !envelope.ok)) {
+            state = retryState;
+            envelope = retryEnvelope;
+          }
+          if (!state.serverLoop) break; // only server-loop triggers stack
+        }
+
+        // Judge: a first-turn reply that used no tools may have stopped early.
+        if (
+          !envelope.calls.length &&
+          envelope.ok &&
+          !afterToolResult &&
+          !state.serverLoop &&
+          !judgeUsed
+        ) {
+          judgeUsed = true;
+          const verdict = await this.judge(win, lastUserText, envelope.content || state.text);
+          if (verdict === "stopped_early") {
+            this.log(`~ ${logTag}: judge says stopped early — retrying with a nudge`);
+            const retryBody = JSON.parse(JSON.stringify(body));
+            retryBody.messages.push(vMessage("user", CONTINUE_REMINDER));
+            const retryState = await this.attempt(win, retryBody, { logTag, wantsStream, expectsTools });
+            const retryEnvelope = extractEnvelope(retryState.text);
+            if (retryState.text.trim()) {
+              state = retryState;
+              envelope = retryEnvelope;
+            }
+          } else if (verdict) {
+            this.log(`  · ${logTag}: judge verdict: ${verdict}`);
+          }
         }
       }
 
@@ -285,7 +419,6 @@ class ApiServer {
         const id = "venice-" + Date.now();
         if (expectsTools) {
           if (envelope.ok && envelope.calls.length) {
-            // replay reasoning first (it was buffered), then the calls
             if (state.reasoning) this.sseChunk(res, this.openAiChunk(id, logTag, { reasoning_content: state.reasoning }, null));
             envelope.calls.forEach((call, index) => {
               this.sseChunk(res, this.openAiChunk(id, logTag, {

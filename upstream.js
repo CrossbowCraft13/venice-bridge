@@ -37,12 +37,14 @@ function closeJob(job) {
 }
 
 /**
- * Execute a chat in the hidden page and yield normalized upstream events.
+ * Execute a chat in the hidden page. Returns { events, abort } where `events`
+ * yields normalized upstream events and `abort()` cancels the in-flight
+ * upstream fetch (used to stop Venice's own spinning tool loop).
  * @param {Electron.BrowserWindow} bridgeWindow the hidden venice.ai window
  * @param {object} veniceBody request body for /api/inference/chat/agents/ad-hoc
  * @yields {object} venice SSE events; throws Error with .status on failure
  */
-async function* runChat(bridgeWindow, veniceBody) {
+function runChat(bridgeWindow, veniceBody) {
   const job = createJob();
   const script = `window.__veniceBridge.chat(${JSON.stringify({ id: job.id, body: veniceBody })})`;
   let result = null;
@@ -64,41 +66,54 @@ async function* runChat(bridgeWindow, veniceBody) {
       }
     });
 
-  try {
-    let i = 0;
-    for (;;) {
-      while (i < job.events.length) {
-        const evt = job.events[i++];
-        if (evt.type === "__end") return;
-        if (evt.type === "__error") {
-          const err = new Error(evt.error || "upstream error");
-          err.status = evt.status || 502;
+  async function* events() {
+    try {
+      let i = 0;
+      for (;;) {
+        while (i < job.events.length) {
+          const evt = job.events[i++];
+          if (evt.type === "__end") return;
+          if (evt.type === "__error") {
+            const err = new Error(evt.error || "upstream error");
+            err.status = evt.status || 502;
+            err.upstream = true;
+            throw err;
+          }
+          yield evt;
+        }
+        if (rerr) throw rerr;
+        if (result) {
+          if (result.ok) return;
+          const err = new Error(result.error || "upstream failed");
+          err.status = result.status || 502;
           err.upstream = true;
           throw err;
         }
-        yield evt;
+        await new Promise((res) => {
+          job.wake = () => {
+            job.wake = null;
+            res();
+          };
+          // race guard: events/result may have landed while the promise was set up
+          if (i < job.events.length || result || rerr || job.closed) if (job.wake) job.wake();
+        });
       }
-      if (rerr) throw rerr;
-      if (result) {
-        if (result.ok) return;
-        const err = new Error(result.error || "upstream failed");
-        err.status = result.status || 502;
-        err.upstream = true;
-        throw err;
-      }
-      await new Promise((res) => {
-        job.wake = () => {
-          job.wake = null;
-          res();
-        };
-        // race guard: events/result may have landed while the promise was set up
-        if (i < job.events.length || result || rerr || job.closed) if (job.wake) job.wake();
-      });
+    } finally {
+      closeJob(job);
+      jobs.delete(job.id);
     }
-  } finally {
-    closeJob(job);
-    jobs.delete(job.id);
   }
+
+  return {
+    events: events(),
+    abort() {
+      if (bridgeWindow && !bridgeWindow.isDestroyed()) {
+        bridgeWindow.webContents
+          .executeJavaScript(`window.__veniceBridge.abortJob(${JSON.stringify(job.id)})`, true)
+          .catch(() => {});
+      }
+    },
+  };
 }
 
 /** Entry point for POST /__bridge/event?id=... (ndjson body from the page). */
