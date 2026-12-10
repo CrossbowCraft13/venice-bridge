@@ -194,12 +194,21 @@ class ApiServer {
 
     const attempt = async (vBody) => {
       const state = { text: "", reasoning: "" };
+      const eventCounts = {};
+      const itemTypes = new Map(); // output_index -> item type ("message" | "reasoning" | …)
       for await (const evt of runChat(win, vBody)) {
+        eventCounts[evt.type || "?"] = (eventCounts[evt.type || "?"] || 0) + 1;
         switch (evt.type) {
+          case "response.output_item.added": {
+            if (evt.item && evt.item.type) itemTypes.set(evt.output_index, evt.item.type);
+            break;
+          }
           case "response.output_text.delta": {
             const delta = evt.delta || "";
-            if (expectsTools) state.text += delta;
-            else {
+            if (itemTypes.get(evt.output_index) === "reasoning") {
+              state.reasoning += delta;
+              if (wantsStream && !expectsTools) this.sseChunk(res, this.openAiChunk("venice-" + Date.now(), logTag, { reasoning_content: delta }, null));
+            } else {
               state.text += delta;
               if (wantsStream) this.sseChunk(res, this.openAiChunk("venice-" + Date.now(), logTag, { content: delta }, null));
             }
@@ -221,9 +230,15 @@ class ApiServer {
           }
           case "response.incomplete":
             throw Object.assign(new Error("Venice generation was incomplete"), { upstream: true });
+          case "__debug":
+            this.log(`  · ${logTag} debug: ${JSON.stringify(evt)}`);
+            break;
           default:
             break;
         }
+      }
+      if (!state.text && !state.reasoning) {
+        this.log(`~ ${logTag}: upstream returned no content events: ${JSON.stringify(eventCounts)}`);
       }
       return state;
     };

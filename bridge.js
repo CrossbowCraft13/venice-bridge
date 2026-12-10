@@ -111,27 +111,6 @@
     return null;
   }
 
-  /** Parse one SSE frame ("event:"/"data:" lines) into an event object. */
-  function parseFrame(frame) {
-    let name = "";
-    const dataLines = [];
-    for (const line of frame.split("\n")) {
-      if (line.startsWith(":")) continue; // keepalive comment
-      if (line.startsWith("event:")) name = line.slice(6).trim();
-      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
-    }
-    if (!dataLines.length) return null;
-    const raw = dataLines.join("\n");
-    if (raw === "[DONE]") return { type: "[DONE]" };
-    try {
-      const obj = JSON.parse(raw);
-      if (obj && typeof obj === "object" && !obj.type && name) obj.type = name;
-      return obj;
-    } catch (e) {
-      return name ? { type: name, raw } : { type: "unknown", raw: raw.slice(0, 2000) };
-    }
-  }
-
   function primaryEmail(user) {
     if (!user) return null;
     const id = user.primary_email_address_id;
@@ -144,23 +123,37 @@
    * server as ndjson, resolves to { ok, status, error? } when finished.
    */
   async function chat(job) {
-    let ctrl = null;
-    const bodyStream = new ReadableStream({
-      start(c) {
-        ctrl = c;
-      },
-    });
-    const postPromise = fetch(
-      "http://127.0.0.1:" + CFG.port + "/__bridge/event?id=" + encodeURIComponent(job.id),
-      { method: "POST", headers: { "content-type": "application/x-ndjson" }, body: bodyStream, duplex: "half" }
-    ).catch((err) => ({ ok: false, err: String(err) }));
-
+    // Events are batched into string-body POSTs: ReadableStream request bodies
+    // from the HTTPS page to the local server fail, plain bodies work.
+    const eventUrl = "http://127.0.0.1:" + CFG.port + "/__bridge/event?id=" + encodeURIComponent(job.id);
+    let sendQueue = [];
+    let sending = false;
+    const flush = () => {
+      if (sending || !sendQueue.length) return;
+      sending = true;
+      const payload = sendQueue.map((e) => JSON.stringify(e) + "\n").join("");
+      sendQueue = [];
+      fetch(eventUrl, {
+        method: "POST",
+        headers: { "content-type": "application/x-ndjson" },
+        body: payload,
+        keepalive: true,
+      })
+        .then(() => {
+          sending = false;
+          flush();
+        })
+        .catch(() => {
+          sending = false;
+        });
+    };
+    const drain = () =>
+      sendQueue.length || sending
+        ? new Promise((r) => setTimeout(r, 10)).then(drain)
+        : Promise.resolve();
     const post = (obj) => {
-      try {
-        ctrl.enqueue(new TextEncoder().encode(JSON.stringify(obj) + "\n"));
-      } catch (e) {
-        /* stream already closed */
-      }
+      sendQueue.push(obj);
+      flush();
     };
 
     try {
@@ -194,42 +187,72 @@
           }
         }
         post({ type: "__error", status: res.status, error: err });
-        ctrl.close();
+        await drain();
         return { ok: false, status: res.status, error: err };
       }
 
       const reader = res.body.getReader();
       const dec = new TextDecoder();
       let buf = "";
-      let done = false;
-      while (!done) {
-        const { value, done: rd } = await reader.read();
-        if (rd) break;
+      let event = "";
+      const data = [];
+      let finished = false;
+      let bytes = 0;
+      const flushLine = (line) => {
+        if (line === "") {
+          if (!data.length) {
+            event = "";
+            return null;
+          }
+          const raw = data.join("\n");
+          data.length = 0;
+          const name = event;
+          event = "";
+          if (raw === "[DONE]") return { type: "[DONE]" };
+          try {
+            const obj = JSON.parse(raw);
+            if (obj && typeof obj === "object" && !obj.type && name) obj.type = name;
+            return obj;
+          } catch (e) {
+            return name ? { type: name, raw: raw.slice(0, 2000) } : { type: "unknown", raw: raw.slice(0, 2000) };
+          }
+        }
+        if (line.startsWith(":")) return null; // keepalive comment
+        const colon = line.indexOf(":");
+        const field = colon < 0 ? line : line.slice(0, colon);
+        let value = colon < 0 ? "" : line.slice(colon + 1);
+        if (value.startsWith(" ")) value = value.slice(1);
+        if (field === "event") event = value;
+        else if (field === "data") data.push(value);
+        return null;
+      };
+      while (!finished) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        bytes += value.length;
         buf += dec.decode(value, { stream: true });
-        let idx;
-        while ((idx = buf.indexOf("\n\n")) >= 0) {
-          const frame = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          const evt = parseFrame(frame);
+        let match;
+        while ((match = /\r\n|\r|\n/.exec(buf))) {
+          const line = buf.slice(0, match.index);
+          buf = buf.slice(match.index + match[0].length);
+          const evt = flushLine(line);
           if (!evt) continue;
           if (evt.type === "[DONE]") {
-            done = true;
+            finished = true;
             break;
           }
           post(evt);
         }
       }
+      post({ type: "__debug", status: res.status, contentType: res.headers.get("content-type"), bytes });
       post({ type: "__end" });
-      ctrl.close();
-      const r = await postPromise.catch(() => null);
-      return { ok: true, status: res.status, posted: !!(r && r.ok) };
+      await drain();
+      return { ok: true, status: res.status, bytes };
     } catch (err) {
       const msg = String((err && err.message) || err);
       const status = /signed-out/i.test(msg) ? 401 : 502;
       post({ type: "__error", status, error: msg });
-      try {
-        ctrl.close();
-      } catch (e) {}
+      await drain();
       return { ok: false, status, error: msg };
     }
   }
