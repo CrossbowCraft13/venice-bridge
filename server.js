@@ -210,7 +210,9 @@ class ApiServer {
               if (wantsStream && !expectsTools) this.sseChunk(res, this.openAiChunk("venice-" + Date.now(), logTag, { reasoning_content: delta }, null));
             } else {
               state.text += delta;
-              if (wantsStream) this.sseChunk(res, this.openAiChunk("venice-" + Date.now(), logTag, { content: delta }, null));
+              // with tool emulation the buffered text is parsed into an envelope
+              // after the stream, so raw deltas must not reach the client
+              if (wantsStream && !expectsTools) this.sseChunk(res, this.openAiChunk("venice-" + Date.now(), logTag, { content: delta }, null));
             }
             break;
           }
