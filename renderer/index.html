@@ -1,0 +1,126 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'" />
+  <title>Venice Bridge</title>
+  <style>
+    :root {
+      --bg: #14101f;
+      --panel: #1d1730;
+      --panel2: #26203f;
+      --text: #eae7f5;
+      --muted: #9d96b8;
+      --accent: #f5b342;
+      --good: #4ad6a0;
+      --bad: #e2596b;
+      --border: #352d55;
+    }
+    * { box-sizing: border-box; margin: 0; }
+    body {
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+      font-size: 14px;
+      user-select: text;
+    }
+    header { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+    header img { width: 40px; height: 40px; }
+    header h1 { font-size: 18px; font-weight: 650; }
+    header p { color: var(--muted); font-size: 12px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin-bottom: 12px;
+    }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .status { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--bad); }
+    .dot.ok { background: var(--good); box-shadow: 0 0 8px var(--good); }
+    .dot.wait { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+    .email { color: var(--muted); font-size: 12px; }
+    .endpoint {
+      display: flex; gap: 8px; align-items: center; margin-top: 10px;
+      background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+      font-family: ui-monospace, "JetBrains Mono", monospace; font-size: 12.5px;
+    }
+    .endpoint code { flex: 1; overflow-x: auto; white-space: nowrap; }
+    button {
+      background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 14px; cursor: pointer; font-size: 13px;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #1a1206; font-weight: 650; }
+    button.primary:hover { filter: brightness(1.08); }
+    .muted { color: var(--muted); font-size: 12px; line-height: 1.5; }
+    .models { display: flex; justify-content: space-between; align-items: baseline; }
+    .models b { font-size: 15px; }
+    #log {
+      background: #0d0a16; border: 1px solid var(--border); border-radius: 8px;
+      height: 180px; overflow-y: auto; padding: 8px 10px;
+      font-family: ui-monospace, monospace; font-size: 11px; line-height: 1.6; color: #b9b3d0;
+      white-space: pre-wrap; word-break: break-all;
+    }
+    .challenge {
+      display: none; background: #3a1f28; border: 1px solid #6b3543; color: #f3c1ca;
+      border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 12.5px;
+    }
+    .challenge.show { display: block; }
+  </style>
+</head>
+<body>
+  <header>
+    <img src="../assets/icon.svg" alt="" />
+    <div>
+      <h1>Venice Bridge</h1>
+      <p>Your Venice.ai web account as a local OpenAI-compatible API</p>
+    </div>
+  </header>
+
+  <div class="challenge" id="challenge">
+    Cloudflare is checking the hidden browser. Click the button below and complete any prompt in the browser window.
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div class="status"><span class="dot" id="dot"></span><span id="statusText">starting…</span></div>
+      <span class="email" id="email"></span>
+    </div>
+    <div style="margin-top: 12px; display: flex; gap: 8px; flex-wrap: wrap;">
+      <button class="primary" id="signIn">Sign in to Venice</button>
+      <button id="showBrowser">Show browser</button>
+      <button id="refresh">Refresh models</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <span class="muted">OpenAI-compatible endpoint — use it as the <b>base URL</b> in any agent or harness (key can be any value):</span>
+    </div>
+    <div class="endpoint">
+      <code id="endpoint">http://127.0.0.1:…/v1</code>
+      <button id="copyCurl" style="padding: 4px 10px; font-size: 12px;">Copy curl</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="models">
+      <span class="muted">Models available</span>
+      <b id="modelCount">–</b>
+    </div>
+    <p class="muted" style="margin-top: 8px">
+      Default model: <code id="defaultModel">…</code>. Streaming, reasoning tokens and OpenAI tool calling are supported.
+    </p>
+  </div>
+
+  <div class="card">
+    <div class="muted" style="margin-bottom: 8px">Activity</div>
+    <div id="log"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

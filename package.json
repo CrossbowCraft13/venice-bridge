@@ -1,0 +1,47 @@
+{
+  "name": "venice-bridge",
+  "productName": "Venice Bridge",
+  "version": "1.0.0",
+  "description": "Expose your Venice.ai web account as a local OpenAI-compatible API, forwarded through a hidden browser you log into.",
+  "main": "main.js",
+  "type": "commonjs",
+  "license": "MIT",
+  "author": "Venice Bridge contributors",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --linux AppImage"
+  },
+  "devDependencies": {
+    "electron": "^38.2.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "ai.venice.bridge",
+    "productName": "venice-bridge",
+    "files": [
+      "main.js",
+      "server.js",
+      "upstream.js",
+      "translate.js",
+      "models.js",
+      "bridge.js",
+      "preload.js",
+      "renderer/**",
+      "assets/**"
+    ],
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Network",
+      "icon": "assets/icons",
+      "artifactName": "Venice-Bridge-${version}-${arch}.AppImage",
+      "syncDesktopName": true
+    }
+  },
+  "allowScripts": {
+    "electron@38.8.6": true,
+    "electron-winstaller@5.4.0": true
+  },
+  "desktopName": "venice-bridge.desktop"
+}
