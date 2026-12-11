@@ -13,6 +13,18 @@ const { ApiServer } = require("./server");
 const { MODELS, DEFAULT_MODEL, resolveModelId } = require("./models");
 
 const PORT = Number(process.env.VENICE_BRIDGE_PORT || 8717);
+
+// The bridge must survive anything: log stray errors instead of dying.
+// An unhandled EPIPE (client disconnecting mid-stream) used to kill the app.
+function fatalLog(kind, err) {
+  const line = `${kind}: ${(err && (err.stack || err.message)) || err}`;
+  try {
+    fs.appendFileSync(app.getPath("userData") + "/crash.log", new Date().toISOString() + " " + line + "\n");
+  } catch (e) {}
+  console.error(line);
+}
+process.on("uncaughtException", (e) => fatalLog("uncaught exception", e));
+process.on("unhandledRejection", (e) => fatalLog("unhandled rejection", e));
 const MIDDLEFACE_VERSION = process.env.VENICE_WEB_MIDDLEFACE || "0.1.1128";
 const REQUIRED_KEY = process.env.VENICE_BRIDGE_KEY || null;
 const VENICE_URL = "https://venice.ai";
@@ -42,6 +54,9 @@ function log(line) {
   state.logs.push(stamped);
   if (state.logs.length > 400) state.logs.shift();
   console.log(line);
+  try {
+    fs.appendFileSync(app.getPath("userData") + "/bridge.log", new Date().toISOString() + " " + line + "\n");
+  } catch (e) {}
   if (dashWin && !dashWin.isDestroyed()) dashWin.webContents.send("bridge:log", stamped);
 }
 

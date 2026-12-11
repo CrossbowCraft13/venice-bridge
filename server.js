@@ -65,6 +65,12 @@ class ApiServer {
   constructor(deps) {
     this.deps = deps;
     this.server = http.createServer((req, res) => this.route(req, res));
+    // client disconnects mid-request must never take the process down
+    this.server.on("clientError", (err, socket) => {
+      try {
+        socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+      } catch (e) {}
+    });
   }
 
   listen(port) {
@@ -103,6 +109,9 @@ class ApiServer {
 
   async route(req, res) {
     const url = new URL(req.url, `http://${HOST}`);
+    // aborted requests surface as 'error' events; never let them crash us
+    res.on("error", () => {});
+    req.on("error", () => {});
     try {
       if (req.method === "OPTIONS") {
         res.writeHead(204, CORS);
@@ -133,8 +142,15 @@ class ApiServer {
       this.send(res, 404, { error: { message: `no route: ${req.method} ${url.pathname}`, type: "not_found" } });
     } catch (err) {
       this.log(`! ${req.method} ${url.pathname}: ${err.message}`);
-      if (!res.headersSent) this.send(res, 500, { error: { message: err.message, type: "internal_error" } });
-      else res.end();
+      if (!res.headersSent) {
+        try {
+          this.send(res, 500, { error: { message: err.message, type: "internal_error" } });
+        } catch (e) {}
+      } else if (!res.writableEnded) {
+        try {
+          res.end();
+        } catch (e) {}
+      }
     }
   }
 
@@ -145,9 +161,12 @@ class ApiServer {
       id: m.id,
       object: "model",
       created: 1700000000,
-      owned_by: "venice-web",
+      // owned_by "vllm" + max_model_len let vLLM-style clients (opencode,
+      // OpenWebUI, ...) auto-discover this endpoint's catalogue.
+      owned_by: "vllm",
       name: m.name,
       context_length: m.context_length || m.context,
+      max_model_len: m.context_length || m.context || 128000,
     }));
   }
 
@@ -159,11 +178,19 @@ class ApiServer {
   }
 
   sseChunk(res, obj) {
-    res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    if (res.destroyed || res.writableEnded) return;
+    try {
+      res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    } catch (e) {
+      /* client vanished mid-stream */
+    }
   }
 
   sseDone(res) {
-    res.write("data: [DONE]\n\n");
+    if (res.destroyed || res.writableEnded) return;
+    try {
+      res.write("data: [DONE]\n\n");
+    } catch (e) {}
   }
 
   openAiChunk(id, model, delta, finish, extra) {
@@ -187,7 +214,7 @@ class ApiServer {
    * Returns the collected state; sets state.serverLoop when Venice's own
    * agent loop ran past SERVER_LOOP_STEPS (the stream is aborted then).
    */
-  async attempt(win, vBody, { logTag, wantsStream, expectsTools }) {
+  async attempt(win, vBody, { res, logTag, wantsStream, expectsTools }) {
     const state = { text: "", reasoning: "", serverLoop: false, nativeTools: [] };
     const eventCounts = {};
     const itemTypes = new Map();
@@ -356,7 +383,7 @@ class ApiServer {
     })();
 
     try {
-      let state = await this.attempt(win, body, { logTag, wantsStream, expectsTools });
+      let state = await this.attempt(win, body, { res, logTag, wantsStream, expectsTools });
       let envelope = expectsTools ? extractEnvelope(state.text) : { ok: false, text: state.text };
       let judgeUsed = false;
 
@@ -378,7 +405,7 @@ class ApiServer {
           this.log(`~ ${logTag}: retry ${formatRetries} (${state.serverLoop ? "server tool loop" : empty ? "empty reply" : continueNoCall ? "continue without calls" : "prose instead of envelope"})`);
           const retryBody = JSON.parse(JSON.stringify(body));
           retryBody.messages.push(vMessage("user", trigger));
-          const retryState = await this.attempt(win, retryBody, { logTag, wantsStream, expectsTools });
+          const retryState = await this.attempt(win, retryBody, { res, logTag, wantsStream, expectsTools });
           const retryEnvelope = extractEnvelope(retryState.text);
           // preferAnswer: a blank or invalid retry never replaces a real answer
           if (retryState.text.trim() && (retryEnvelope.ok || !envelope.ok)) {
@@ -402,7 +429,7 @@ class ApiServer {
             this.log(`~ ${logTag}: judge says stopped early — retrying with a nudge`);
             const retryBody = JSON.parse(JSON.stringify(body));
             retryBody.messages.push(vMessage("user", CONTINUE_REMINDER));
-            const retryState = await this.attempt(win, retryBody, { logTag, wantsStream, expectsTools });
+            const retryState = await this.attempt(win, retryBody, { res, logTag, wantsStream, expectsTools });
             const retryEnvelope = extractEnvelope(retryState.text);
             if (retryState.text.trim()) {
               state = retryState;
@@ -466,9 +493,13 @@ class ApiServer {
     } catch (err) {
       this.log(`✗ ${logTag}: ${err.message}`);
       if (wantsStream) {
-        res.write(`data: ${JSON.stringify({ error: { message: err.message, type: err.status === 401 ? "authentication_error" : "upstream_error", code: err.status || 502 } })}\n\n`);
-        res.write("data: [DONE]\n\n");
-        res.end();
+        try {
+          res.write(`data: ${JSON.stringify({ error: { message: err.message, type: err.status === 401 ? "authentication_error" : "upstream_error", code: err.status || 502 } })}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+        } catch (e) {
+          /* client already gone */
+        }
       } else if (!res.headersSent) {
         const status = err.status === 401 ? 401 : err.status === 400 || err.status === 404 ? err.status : 502;
         this.apiError(res, status, err.message, err.status === 401 ? "authentication_error" : "upstream_error");

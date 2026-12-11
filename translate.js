@@ -192,11 +192,46 @@ function* jsonSpans(text) {
   }
 }
 
+/** Escape literal newlines/tabs inside JSON strings (models pretty-print the envelope). */
+function escapeRawWhitespace(s) {
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (const ch of s) {
+    if (inStr) {
+      if (esc) {
+        esc = false;
+        out += ch;
+      } else if (ch === "\\") {
+        esc = true;
+        out += ch;
+      } else if (ch === '"') {
+        inStr = false;
+        out += ch;
+      } else if (ch === "\n") {
+        out += "\\n";
+      } else if (ch === "\r") {
+        out += "\\r";
+      } else if (ch === "\t") {
+        out += "\\t";
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') inStr = true;
+      out += ch;
+    }
+  }
+  return out;
+}
+
 function tryParse(candidates) {
   const repairs = [
     (s) => s,
     (s) => s.replace(/,\s*([}\]])/g, "$1"), // trailing commas
     (s) => s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, " "), // control chars
+    (s) => escapeRawWhitespace(s), // pretty-printed strings
+    (s) => escapeRawWhitespace(s.replace(/,\s*([}\]])/g, "$1")), // both
   ];
   for (const c of candidates) {
     for (const repair of repairs) {
