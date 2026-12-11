@@ -10,7 +10,7 @@
  */
 const http = require("http");
 const { runChat, handleEventPost } = require("./upstream");
-const { buildVeniceBody, extractEnvelope, sanitizeReplyText } = require("./translate");
+const { buildVeniceBody, extractEnvelope, sanitizeReplyText, vMessage } = require("./translate");
 const { MODELS, DEFAULT_MODEL, resolveModelId } = require("./models");
 
 const HOST = "127.0.0.1";
