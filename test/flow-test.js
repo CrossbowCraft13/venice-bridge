@@ -1,0 +1,268 @@
+/**
+ * test/flow-test.js — offline smoke test of the full chat flow.
+ * Stubs the upstream module and runs handleChat through its paths:
+ * plain streaming, tool calls, empty-reply retry, prose retry, server loop.
+ * Run: node test/flow-test.js
+ */
+const assert = require("assert");
+
+// Patch the upstream exports BEFORE server.js destructures them.
+const upstream = require("../upstream");
+const { handleEventPost } = upstream;
+
+/** Build a scripted upstream: each call consumes the next script. */
+let currentScript = null;
+function stubUpstream(scripts) {
+  const calls = [];
+  currentScript = { scripts, calls };
+  return calls;
+}
+
+// server.js destructures runChat once at require time — bind an indirection
+// that always dispatches to the CURRENT script.
+upstream.runChat = (win, vBody) => {
+  const { scripts, calls } = currentScript || { scripts: [{ events: [] }], calls: [] };
+  const script = scripts[Math.min(calls.length, scripts.length - 1)];
+  calls.push(vBody);
+  return {
+    events: (async function* () {
+      for (const evt of script.events) {
+        if (evt === "__text") {
+          // default: emit one content delta with the script's text
+          yield { type: "response.output_item.added", output_index: 0, item: { type: "message" } };
+          yield { type: "response.output_text.delta", output_index: 0, delta: script.text };
+        } else yield evt;
+      }
+    })(),
+    abort() {},
+  };
+};
+
+// Minimal fakes
+const res = (() => {
+  const chunks = [];
+  return {
+    chunks,
+    headersSent: false,
+    destroyed: false,
+    writableEnded: false,
+    writeHead(status, headers) {
+      this.status = status;
+      this.headers = headers;
+      this.headersSent = true;
+    },
+    write(s) {
+      chunks.push(s);
+    },
+    end(b) {
+      this.writableEnded = true;
+      if (b) this.chunks.push(b);
+    },
+    on() {},
+    body() {
+      return chunks.join("");
+    },
+  };
+})();
+
+const win = { isDestroyed: () => false, webContents: { executeJavaScript: async () => ({ ok: true }) } };
+
+const server = new (require("../server").ApiServer)({
+  getBridgeWindow: () => win,
+  getAuth: async () => ({ signedIn: true, email: "test@test" }),
+  getLiveModels: () => [],
+  log: () => {},
+  requiredKey: null,
+});
+
+const TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "read_file",
+      description: "Read a file",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    },
+  },
+];
+
+function fakeRes() {
+  return Object.assign(Object.create(Object.getPrototypeOf(res)), {
+    chunks: [],
+    headersSent: false,
+    destroyed: false,
+    writableEnded: false,
+    status: null,
+    writeHead(s, h) {
+      this.status = s;
+      this.headers = h;
+      this.headersSent = true;
+    },
+    write(x) {
+      this.chunks.push(x);
+    },
+    end(b) {
+      this.writableEnded = true;
+      if (b) this.chunks.push(b);
+    },
+    on() {},
+    body() {
+      return this.chunks.join("");
+    },
+  });
+}
+
+function fakeReq(body) {
+  // readBody subscribes to data/end; deliver the JSON body then end
+  const payload = Buffer.from(JSON.stringify(body));
+  return {
+    headers: {},
+    destroyed: false,
+    on(evt, cb) {
+      if (evt === "data") setImmediate(() => cb(payload));
+      if (evt === "end") setImmediate(cb);
+    },
+    destroy() {
+      this.destroyed = true;
+    },
+  };
+}
+
+function chat(body) {
+  const r = fakeRes();
+  return server.handleChat(fakeReq(body), r, body).then(
+    () => r,
+    (e) => e
+  );
+}
+
+(async () => {
+  // 1. plain streaming, no tools: content deltas must stream
+  stubUpstream([{ events: ["__text"], text: "hello world" }]);
+  let r = await chat({ model: "m", stream: true, messages: [{ role: "user", content: "hi" }] });
+  assert(!(r instanceof Error), "plain stream threw: " + r);
+  assert(r && r.body().includes('"content":"hello world"'), "delta content missing, got: " + (r && r.body ? r.body().slice(0, 200) : r));
+  assert(r.body().includes("[DONE]"), "DONE missing");
+  console.log("✓ plain streaming");
+
+  // 2. tool call envelope: must emit tool_calls + finish tool_calls
+  stubUpstream([
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "message" } },
+        { type: "response.output_text.delta", output_index: 0, delta: '{"content":"","status":"continue","tool_calls":[{"id":"c1","name":"read_file","arguments":{"path":"/x"}}]}' },
+      ],
+    },
+  ]);
+  r = await chat({ model: "m", stream: true, messages: [{ role: "user", content: "read /x" }], tools: TOOLS });
+  assert(!(r instanceof Error), "tool stream threw: " + r);
+  assert(r.body().includes('"name":"read_file"'), "tool_calls missing in stream");
+  assert(r.body().includes('"finish_reason":"tool_calls"'), "finish tool_calls missing");
+  console.log("✓ streaming tool call");
+
+  // 3. empty reply then retry produces envelope with calls (retry improved)
+  stubUpstream([
+    { events: [{ type: "response.output_item.added", output_index: 0, item: { type: "message" } }, { type: "response.output_text.delta", output_index: 0, delta: "" }] },
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "message" } },
+        { type: "response.output_text.delta", output_index: 0, delta: '{"content":"found it","status":"done","tool_calls":[]}' },
+      ],
+    },
+  ]);
+  r = await chat({ model: "m", messages: [{ role: "user", content: "hi" }], tools: TOOLS });
+  assert(!(r instanceof Error), "empty-retry threw: " + r);
+  const parsed = JSON.parse(r.body());
+  assert.equal(parsed.choices[0].message.content, "found it", "retry result not used");
+  console.log("✓ empty-reply retry");
+
+  // 4. server tool loop: abort + retry with reminder, retry still loops but
+  //    the last retry runs to the end and delivers its text
+  stubUpstream([
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "veniceai:tool_call_generation", id: "s1" } },
+        { type: "response.output_item.added", output_index: 1, item: { type: "veniceai:tool_call_generation", id: "s2" } },
+        { type: "response.output_item.added", output_index: 2, item: { type: "veniceai:tool_call_generation", id: "s3" } },
+        { type: "response.output_item.added", output_index: 3, item: { type: "veniceai:tool_call_generation", id: "s4" } },
+        { type: "response.output_text.delta", output_index: 0, delta: "looping" },
+      ],
+    },
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "message" } },
+        { type: "response.output_text.delta", output_index: 0, delta: '{"content":"recovered answer","status":"done","tool_calls":[]}' },
+      ],
+    },
+  ]);
+  r = await chat({ model: "m", messages: [{ role: "user", content: "hi" }], tools: TOOLS });
+  assert(!(r instanceof Error), "server-loop threw: " + r);
+  assert(JSON.parse(r.body()).choices[0].message.content.includes("recovered"), "loop recovery not used");
+  console.log("✓ server loop abort + retry");
+
+  // 5. prose reply on first turn: retried, but a no-better retry keeps the first
+  stubUpstream([
+    { events: ["__text"], text: "I could read the file if you want." },
+    { events: ["__text"], text: "the file says hi" },
+  ]);
+  r = await chat({ model: "m", messages: [{ role: "user", content: "read /x" }], tools: TOOLS });
+  assert(!(r instanceof Error), "prose retry threw: " + r);
+  const kept = JSON.parse(r.body()).choices[0].message.content;
+  assert(kept.includes("could read"), "first reply not kept, got: " + kept);
+  // ...and when the retry IS better (envelope-compliant), it replaces
+  stubUpstream([
+    { events: ["__text"], text: "I could read the file if you want." },
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "message" } },
+        { type: "response.output_text.delta", output_index: 0, delta: '{"content":"file contents here","status":"done","tool_calls":[]}' },
+      ],
+    },
+  ]);
+  r = await chat({ model: "m", messages: [{ role: "user", content: "read /x" }], tools: TOOLS });
+  assert(!(r instanceof Error), "prose retry v2 threw: " + r);
+  assert(JSON.parse(r.body()).choices[0].message.content.includes("file contents"), "better retry not used");
+  console.log("✓ prose retry");
+
+  // 6. tool result turn: prose answer accepted without retry, judge approves
+  stubUpstream([{ events: ["__text"], text: "The file contains: milk." }]);
+  r = await chat({
+    model: "m",
+    messages: [
+      { role: "user", content: "read /x" },
+      { role: "assistant", tool_calls: [{ id: "c9", type: "function", function: { name: "read_file", arguments: "{\"path\":\"/x\"}" } }] },
+      { role: "tool", tool_call_id: "c9", content: "milk" },
+    ],
+    tools: TOOLS,
+  });
+  assert(!(r instanceof Error), "after-tool turn threw: " + r);
+  console.log("✓ after-tool-result turn");
+
+  // 7. reasoning model: reasoning deltas separate from content
+  stubUpstream([
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "reasoning" } },
+        { type: "response.output_item.added", output_index: 1, item: { type: "message" } },
+        { type: "response.output_text.delta", output_index: 0, delta: "thinking" },
+        { type: "response.output_text.delta", output_index: 1, delta: "the answer" },
+      ],
+    },
+  ]);
+  r = await chat({ model: "m", messages: [{ role: "user", content: "hi" }] });
+  assert(!(r instanceof Error), "reasoning threw: " + r);
+  const p2 = JSON.parse(r.body());
+  assert.equal(p2.choices[0].message.reasoning_content, "thinking");
+  assert.equal(p2.choices[0].message.content, "the answer");
+  console.log("✓ reasoning separation");
+
+  // 8. event correlation still works
+  assert.equal(handleEventPost("nope", "{}\n"), false);
+  console.log("✓ event post for unknown job");
+
+  console.log("\nALL FLOW TESTS PASSED");
+  process.exit(0);
+})().catch((e) => {
+  console.error("FLOW TEST FAILED:", e);
+  process.exit(1);
+});

@@ -1,7 +1,7 @@
 {
   "name": "venice-bridge",
   "productName": "Venice Bridge",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Expose your Venice.ai web account as a local OpenAI-compatible API, forwarded through a hidden browser you log into.",
   "main": "main.js",
   "type": "commonjs",

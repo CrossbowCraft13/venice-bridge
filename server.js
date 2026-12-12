@@ -187,7 +187,7 @@ class ApiServer {
    * loop unless stopServerLoop is false (the last retry runs to the end so the
    * turn always gets an answer).
    */
-  async attempt(win, vBody, { logTag, wantsStream, expectsTools, stopServerLoop = true }) {
+  async attempt(win, vBody, res, { logTag, wantsStream, expectsTools, stopServerLoop = true }) {
     const state = { text: "", reasoning: "", serverLoop: false, nativeTools: [] };
     const eventCounts = {};
     const itemTypes = new Map();
@@ -329,7 +329,7 @@ class ApiServer {
 
     try {
       const opts = { logTag, wantsStream, expectsTools };
-      let state = await this.attempt(win, body, opts);
+      let state = await this.attempt(win, body, res, opts);
       let message = expectsTools ? readEnvelope(state.text, toolNames) : { tool_calls: null, content: state.text, sawEnvelope: false, problems: [] };
 
       if (expectsTools) {
@@ -356,7 +356,7 @@ class ApiServer {
           this.log(`~ ${logTag}: ${decision.reason}, retrying`);
           const retryBody = withRetryReminder(body, decision.reminder);
           // the last allowed retry runs to the end, so the turn always gets an answer
-          const retryState = await this.attempt(win, retryBody, { ...opts, stopServerLoop: formatRetries < 2 });
+          const retryState = await this.attempt(win, retryBody, res, { ...opts, stopServerLoop: formatRetries < 2 });
           const retryMessage = readEnvelope(retryState.text, toolNames);
           if (this.preferAnswer(retryMessage, message, { replaceAnswer: decision.replaceAnswer })) {
             state = retryState;
