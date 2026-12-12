@@ -368,6 +368,30 @@ class ApiServer {
           }
         }
 
+        // toEnvelope already drops unknown tools from tool_calls and records
+        // them in problems. If calls remain, forward them; if the model only
+        // tried tools the client does not have, degrade to a text reply —
+        // forwarding nothing stalls agents waiting for a tool result.
+        if (message.problems && message.problems.length) {
+          if (message.tool_calls && message.tool_calls.length) {
+            message = { ...message, problems: [] };
+          } else {
+            const attempted = [...message.problems.join("; ").matchAll(/"([^"]+)" is not an available tool/g)].map((m) => m[1]);
+            const note = attempted.length
+              ? `I tried to use tool(s) that are not available: ${attempted.join(", ")}. Available tools: ${toolNames.join(", ")}.`
+              : `My last reply could not be executed: ${message.problems.join("; ")}.`;
+            this.log(`  · ${logTag}: tool calls all invalid (${attempted.join(", ")}) — degrading to text`);
+            message = {
+              tool_calls: null,
+              content: (message.content || "").trim() || note,
+              sawEnvelope: true,
+              status: "done",
+              problems: [],
+              brokenEnvelope: false,
+            };
+          }
+        }
+
         // Never forward a blank assistant turn: it is invisible in the client.
         if (isEmptyAnswer(message)) {
           const fallback = state.text.trim() ? sanitizeReplyText(state.text) : REMINDERS.EMPTY_MARKER;

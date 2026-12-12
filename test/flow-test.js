@@ -260,6 +260,41 @@ function chat(body) {
   assert.equal(handleEventPost("nope", "{}\n"), false);
   console.log("✓ event post for unknown job");
 
+  // 9. model invents a tool: partial invalid names are dropped, valid kept
+  stubUpstream([
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "message" } },
+        { type: "response.output_text.delta", output_index: 0, delta: '{"content":"checking","status":"continue","tool_calls":[{"id":"c1","name":"read_file","arguments":{"path":"/x"}},{"id":"c2","name":"view_media","arguments":{}}]}' },
+      ],
+    },
+  ]);
+  r = await chat({ model: "m", messages: [{ role: "user", content: "read /x" }], tools: TOOLS });
+  assert(!(r instanceof Error), "partial-invalid threw: " + r);
+  const part = JSON.parse(r.body());
+  assert.equal(part.choices[0].finish_reason, "tool_calls");
+  assert.equal(part.choices[0].message.tool_calls.length, 1, "invalid call not dropped");
+  assert.equal(part.choices[0].message.tool_calls[0].function.name, "read_file");
+  console.log("✓ invalid tool call dropped, valid kept");
+
+  // 10. model invents ONLY bogus tools: degrade to a text reply, not empty calls
+  stubUpstream([
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "message" } },
+        { type: "response.output_text.delta", output_index: 0, delta: '{"content":"","status":"continue","tool_calls":[{"id":"c1","name":"view_media","arguments":{}}]}' },
+      ],
+    },
+    { events: ["__text"], text: "still calling view_media" },
+    { events: ["__text"], text: "still calling view_media 2" },
+  ]);
+  r = await chat({ model: "m", messages: [{ role: "user", content: "do a thing" }], tools: TOOLS });
+  assert(!(r instanceof Error), "all-invalid threw: " + r);
+  const all = JSON.parse(r.body());
+  assert.equal(all.choices[0].finish_reason, "stop", "expected stop, got: " + JSON.stringify(all.choices[0]));
+  assert(all.choices[0].message.content.includes("not available"), "degrade note missing: " + all.choices[0].message.content);
+  console.log("✓ all-invalid calls degrade to text");
+
   console.log("\nALL FLOW TESTS PASSED");
   process.exit(0);
 })().catch((e) => {
