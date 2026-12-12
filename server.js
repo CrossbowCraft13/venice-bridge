@@ -7,10 +7,24 @@
  *   POST /__bridge/event         internal: events from the hidden page
  *
  * Binds to 127.0.0.1 only. Any bearer key is accepted unless BRIDGE_KEY is set.
+ *
+ * The retry/decision engine mirrors the measured reference design:
+ * structural retry triggers with dedicated reminders, a judge only for the
+ * case structure cannot settle (a reply that ends right after a tool result),
+ * separate format/judge budgets, and an explicit pick of the best reply.
  */
 const http = require("http");
 const { runChat, handleEventPost } = require("./upstream");
-const { buildVeniceBody, extractEnvelope, sanitizeReplyText, vMessage } = require("./translate");
+const {
+  buildVeniceBody,
+  withRetryReminder,
+  readEnvelope,
+  isEmptyAnswer,
+  sanitizeReplyText,
+  buildJudgeRequest,
+  judgeDecision,
+  REMINDERS,
+} = require("./translate");
 const { MODELS, DEFAULT_MODEL, resolveModelId } = require("./models");
 
 const HOST = "127.0.0.1";
@@ -20,48 +34,14 @@ const CORS = {
   "access-control-allow-headers": "*",
 };
 
-const FORMAT_REMINDER =
-  '(format reminder) Your previous reply did not follow the required protocol. Reply again with ONLY the JSON envelope: {"content": string, "status": "continue"|"done"|"ask", "tool_calls": [{ "id", "name", "arguments" }]}';
-const CONTINUE_REMINDER =
-  '(format reminder) Do not describe what you could do — do it. If a tool is needed to answer, set status to "continue" and put the call(s) in "tool_calls" now. If the result is already in this conversation, state it. Reply with ONLY the JSON envelope.';
-const EMPTY_REMINDER =
-  '(format reminder) Your previous reply was empty. Reply again with ONLY the JSON envelope: {"content": string, "status": "continue"|"done"|"ask", "tool_calls": []}';
-const nativeCallReminder = (attempted) =>
-  `(format reminder) Your tools work — but the ONLY way to call one is through the JSON envelope's "tool_calls" field with its {"id", "name", "arguments"} shape.${attempted && attempted.length ? ` You tried to call ${attempted.map((t) => `"${t}"`).join(", ")} natively — that syntax does nothing here; put the same call in "tool_calls" instead.` : " Native tool syntax does nothing here."} Reply again with ONLY the envelope.`;
-
 /** Venice's own agent loop inside one response: past this many tool-parsing
  * steps the model is looping on "Tool not found" and the turn is wasted. */
 const SERVER_LOOP_STEPS = 3;
 
 const JUDGE_MODEL = process.env.VENICE_BRIDGE_JUDGE_MODEL || "qwen3-5-35b-a3b";
 const JUDGE_TIMEOUT_MS = Number(process.env.VENICE_BRIDGE_JUDGE_TIMEOUT || 45_000);
-const JUDGE_PROMPT = (request, reply) =>
-  [
-    "Decide whether an AI assistant's reply completed the user's request. The assistant has tools available but used none in this reply.",
-    "",
-    "User request:",
-    request,
-    "",
-    "Assistant reply:",
-    reply,
-    "",
-    "Verdicts:",
-    '- finished: the reply contains the actual result the user asked for',
-    "- needs_user: the reply asks the user a question only they can answer",
-    "- stopped_early: the reply describes intent, plans ahead, or says what it could do, instead of providing the result",
-    "",
-    "Answer with exactly one word: finished, needs_user, or stopped_early.",
-  ].join("\n");
 
 class ApiServer {
-  /**
-   * @param {object} deps
-   * @param {() => Electron.BrowserWindow|null} deps.getBridgeWindow
-   * @param {() => Promise<{signedIn: boolean, email: string|null}>} deps.getAuth
-   * @param {() => object[]} deps.getLiveModels   cached live model list
-   * @param {(line: string) => void} deps.log
-   * @param {string|null} deps.requiredKey
-   */
   constructor(deps) {
     this.deps = deps;
     this.server = http.createServer((req, res) => this.route(req, res));
@@ -142,15 +122,10 @@ class ApiServer {
       this.send(res, 404, { error: { message: `no route: ${req.method} ${url.pathname}`, type: "not_found" } });
     } catch (err) {
       this.log(`! ${req.method} ${url.pathname}: ${err.message}`);
-      if (!res.headersSent) {
-        try {
-          this.send(res, 500, { error: { message: err.message, type: "internal_error" } });
-        } catch (e) {}
-      } else if (!res.writableEnded) {
-        try {
-          res.end();
-        } catch (e) {}
-      }
+      try {
+        if (!res.headersSent) this.send(res, 500, { error: { message: err.message, type: "internal_error" } });
+        else if (!res.writableEnded) res.end();
+      } catch (e) {}
     }
   }
 
@@ -161,12 +136,9 @@ class ApiServer {
       id: m.id,
       object: "model",
       created: 1700000000,
-      // owned_by "vllm" + max_model_len let vLLM-style clients (opencode,
-      // OpenWebUI, ...) auto-discover this endpoint's catalogue.
-      owned_by: "vllm",
+      owned_by: "venice-web",
       name: m.name,
       context_length: m.context_length || m.context,
-      max_model_len: m.context_length || m.context || 128000,
     }));
   }
 
@@ -211,10 +183,11 @@ class ApiServer {
   /**
    * One upstream generation. Streams deltas when they are safe to forward
    * (never with tool emulation — the buffered text is parsed afterwards).
-   * Returns the collected state; sets state.serverLoop when Venice's own
-   * agent loop ran past SERVER_LOOP_STEPS (the stream is aborted then).
+   * Sets state.serverLoop / state.nativeTools; aborts a spinning Venice tool
+   * loop unless stopServerLoop is false (the last retry runs to the end so the
+   * turn always gets an answer).
    */
-  async attempt(win, vBody, { res, logTag, wantsStream, expectsTools }) {
+  async attempt(win, vBody, { logTag, wantsStream, expectsTools, stopServerLoop = true }) {
     const state = { text: "", reasoning: "", serverLoop: false, nativeTools: [] };
     const eventCounts = {};
     const itemTypes = new Map();
@@ -230,8 +203,8 @@ class ApiServer {
               itemTypes.set(evt.output_index, evt.item.type);
               if (evt.item.type === "veniceai:tool_call_generation" && evt.item.id) {
                 stepIds.add(evt.item.id);
-                if (stepIds.size > SERVER_LOOP_STEPS) {
-                  this.log(`~ ${logTag}: Venice's own tool loop is spinning (${stepIds.size} steps) — aborting and retrying`);
+                if (stopServerLoop && stepIds.size > SERVER_LOOP_STEPS) {
+                  this.log(`~ ${logTag}: Venice's own tool loop is spinning (${stepIds.size} steps) — aborting`);
                   state.serverLoop = true;
                   abort();
                   return state;
@@ -285,27 +258,13 @@ class ApiServer {
     } finally {
       if (state.serverLoop) abort();
     }
-    if (!state.text && !state.reasoning) {
-      this.log(`~ ${logTag}: upstream returned no content events: ${JSON.stringify(eventCounts)}`);
-    }
     return state;
   }
 
-  /** The judge: a second model call deciding whether a no-tool-call reply may end the turn. */
-  async judge(win, userRequest, reply) {
-    const modelId = resolveModelId(JUDGE_MODEL) || DEFAULT_MODEL;
-    const body = {
-      modelId,
-      systemPrompt: { instructions: "" },
-      messages: [vMessage("user", JUDGE_PROMPT(userRequest, reply))],
-      tools: [],
-      clientTools: [],
-      reasoningMode: "disabled",
-    };
-    const run = runChat(win, body);
-    const runEvents = run.events;
+  /** The judge: a second model call deciding whether a reply may end the turn. */
+  async judge(win, judgeBody) {
     try {
-      const run = runChat(win, body);
+      const run = runChat(win, judgeBody);
       const result = await Promise.race([
         (async () => {
           let text = "";
@@ -317,18 +276,14 @@ class ApiServer {
         })(),
         new Promise((r) => setTimeout(() => r(null), JUDGE_TIMEOUT_MS)),
       ]);
-      const verdict = (result || "").toLowerCase();
-      if (verdict.includes("stopped_early")) return "stopped_early";
-      if (verdict.includes("needs_user")) return "needs_user";
-      if (verdict.includes("finished")) return "finished";
-      return null;
+      try {
+        await run.events.return(null);
+      } catch (e) {}
+      if (!result) return null;
+      const parsed = result.match(/"verdict"\s*:\s*"([a-z_]+)"/i);
+      return parsed ? parsed[1].toLowerCase() : result.trim().toLowerCase().split(/\s|"/)[0] || null;
     } catch (e) {
       return null; // a judge failure never blocks the reply
-    } finally {
-      // abandoning the race must not leak the upstream job
-      try {
-        await runEvents.return(null);
-      } catch (e) {}
     }
   }
 
@@ -356,7 +311,7 @@ class ApiServer {
     }
 
     const modelId = resolveModelId(openaiReq.model) || DEFAULT_MODEL;
-    const { expectsTools, body } = buildVeniceBody(openaiReq);
+    const { expectsTools, toolNames, body } = buildVeniceBody(openaiReq);
     body.modelId = modelId;
     const wantsStream = !!openaiReq.stream;
     const t0 = Date.now();
@@ -372,72 +327,51 @@ class ApiServer {
       res.write(": connected\n\n");
     }
 
-    const lastMsg = openaiReq.messages[openaiReq.messages.length - 1];
-    const afterToolResult = !!lastMsg && lastMsg.role === "tool";
-    const lastUserText = (() => {
-      for (let i = openaiReq.messages.length - 1; i >= 0; i--) {
-        const m = openaiReq.messages[i];
-        if (m.role === "user") return typeof m.content === "string" ? m.content : JSON.stringify(m.content);
-      }
-      return "";
-    })();
-
     try {
-      let state = await this.attempt(win, body, { res, logTag, wantsStream, expectsTools });
-      let envelope = expectsTools ? extractEnvelope(state.text) : { ok: false, text: state.text };
-      let judgeUsed = false;
+      const opts = { logTag, wantsStream, expectsTools };
+      let state = await this.attempt(win, body, opts);
+      let message = expectsTools ? readEnvelope(state.text, toolNames) : { tool_calls: null, content: state.text, sawEnvelope: false, problems: [] };
 
-      // Retry ladder for tool-emulated turns. Budget: 2 format retries, 1 judge retry.
       if (expectsTools) {
+        const last = [...openaiReq.messages].reverse().find((m) => m.role !== "system" && m.role !== "developer");
+        const lastRole = last ? last.role : "user";
+        let judged = 0;
         let formatRetries = 0;
+
+        // Up to two extra attempts while the reply is unhelpful. Every trigger
+        // is structural; a reply that ends the turn right after a tool result
+        // is checked by the judge instead. The two budgets are separate.
         for (;;) {
-          const empty = !state.text.trim();
-          const continueNoCall = envelope.ok && envelope.status === "continue" && !envelope.calls.length;
-          const prose = !envelope.ok && !empty;
-          const trigger =
-            state.serverLoop ? nativeCallReminder(state.nativeTools)
-            : empty ? EMPTY_REMINDER
-            : continueNoCall ? CONTINUE_REMINDER
-            : prose && !afterToolResult ? FORMAT_REMINDER
-            : null;
-          if (!trigger || formatRetries >= 2) break;
-          formatRetries++;
-          this.log(`~ ${logTag}: retry ${formatRetries} (${state.serverLoop ? "server tool loop" : empty ? "empty reply" : continueNoCall ? "continue without calls" : "prose instead of envelope"})`);
-          const retryBody = JSON.parse(JSON.stringify(body));
-          retryBody.messages.push(vMessage("user", trigger));
-          const retryState = await this.attempt(win, retryBody, { res, logTag, wantsStream, expectsTools });
-          const retryEnvelope = extractEnvelope(retryState.text);
-          // preferAnswer: a blank or invalid retry never replaces a real answer
-          if (retryState.text.trim() && (retryEnvelope.ok || !envelope.ok)) {
-            state = retryState;
-            envelope = retryEnvelope;
+          let decision = this.shouldRetry(message, lastRole, toolNames, state);
+          if (decision.judge) {
+            if (judged >= 2) break;
+            judged++;
+            const verdict = await this.judge(win, buildJudgeRequest(body, message, resolveModelId(JUDGE_MODEL) || DEFAULT_MODEL));
+            if (verdict) this.log(`  · ${logTag}: judge: ${verdict}`);
+            decision = judgeDecision(verdict);
           }
-          if (!state.serverLoop) break; // only server-loop triggers stack
+          if (!decision.retry) break;
+          if (!decision.reason.startsWith("judge:") && formatRetries++ >= 2) break;
+
+          this.log(`~ ${logTag}: ${decision.reason}, retrying`);
+          const retryBody = withRetryReminder(body, decision.reminder);
+          // the last allowed retry runs to the end, so the turn always gets an answer
+          const retryState = await this.attempt(win, retryBody, { ...opts, stopServerLoop: formatRetries < 2 });
+          const retryMessage = readEnvelope(retryState.text, toolNames);
+          if (this.preferAnswer(retryMessage, message, { replaceAnswer: decision.replaceAnswer })) {
+            state = retryState;
+            message = retryMessage;
+            this.log(`  · ${logTag}: retry improved the reply`);
+          } else {
+            this.log(`  · ${logTag}: retry did not improve the reply, keeping the first`);
+            if (decision.reason.startsWith("judge:")) break;
+          }
         }
 
-        // Judge: a first-turn reply that used no tools may have stopped early.
-        if (
-          envelope.ok &&
-          !envelope.calls.length &&
-          !afterToolResult &&
-          !state.serverLoop &&
-          !judgeUsed
-        ) {
-          judgeUsed = true;
-          const verdict = await this.judge(win, lastUserText, envelope.content || state.text);
-          if (verdict === "stopped_early") {
-            this.log(`~ ${logTag}: judge says stopped early — retrying with a nudge`);
-            const retryBody = JSON.parse(JSON.stringify(body));
-            retryBody.messages.push(vMessage("user", CONTINUE_REMINDER));
-            const retryState = await this.attempt(win, retryBody, { res, logTag, wantsStream, expectsTools });
-            const retryEnvelope = extractEnvelope(retryState.text);
-            if (retryState.text.trim()) {
-              state = retryState;
-              envelope = retryEnvelope;
-            }
-          } else if (verdict) {
-            this.log(`  · ${logTag}: judge verdict: ${verdict}`);
-          }
+        // Never forward a blank assistant turn: it is invisible in the client.
+        if (isEmptyAnswer(message)) {
+          const fallback = state.text.trim() ? sanitizeReplyText(state.text) : REMINDERS.EMPTY_MARKER;
+          message.content = fallback || REMINDERS.EMPTY_MARKER;
         }
       }
 
@@ -451,17 +385,16 @@ class ApiServer {
       if (wantsStream) {
         const id = "venice-" + Date.now();
         if (expectsTools) {
-          if (envelope.ok && envelope.calls.length) {
+          if (message.tool_calls) {
             if (state.reasoning) this.sseChunk(res, this.openAiChunk(id, logTag, { reasoning_content: state.reasoning }, null));
-            envelope.calls.forEach((call, index) => {
+            message.tool_calls.forEach((call, index) => {
               this.sseChunk(res, this.openAiChunk(id, logTag, {
-                tool_calls: [{ index, id: call.id, type: "function", function: { name: call.function.name, arguments: call.function.arguments } }],
+                tool_calls: [{ index, id: call.id, type: "function", function: call.function }],
               }, null));
             });
             this.sseChunk(res, this.openAiChunk(id, logTag, {}, "tool_calls", { usage }));
           } else {
-            const content = envelope.ok ? envelope.content : sanitizeReplyText(state.text);
-            this.sseChunk(res, this.openAiChunk(id, logTag, { reasoning_content: state.reasoning || undefined, content }, null));
+            this.sseChunk(res, this.openAiChunk(id, logTag, { reasoning_content: state.reasoning || undefined, content: message.content }, null));
             this.sseChunk(res, this.openAiChunk(id, logTag, {}, "stop", { usage }));
           }
         } else {
@@ -471,21 +404,22 @@ class ApiServer {
         res.end();
         this.log(`✓ ${logTag} streamed ${usage.completion_tokens}tok in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
       } else {
-        let message, finish;
-        if (expectsTools && envelope.ok && envelope.calls.length) {
-          message = { role: "assistant", content: envelope.content || null, tool_calls: envelope.calls.map((c) => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments } })) };
+        let msg, finish;
+        if (expectsTools && message.tool_calls) {
+          msg = { role: "assistant", content: message.content || null, tool_calls: message.tool_calls.map((c) => ({ id: c.id, type: "function", function: c.function })) };
           finish = "tool_calls";
+          this.log(`  <- tools: ${message.tool_calls.map((c) => `${c.function.name}(${c.function.arguments.slice(0, 80)})`).join(" | ")}`);
         } else {
-          message = { role: "assistant", content: envelope.ok ? envelope.content : sanitizeReplyText(state.text) };
+          msg = { role: "assistant", content: message.content };
           finish = "stop";
         }
-        if (state.reasoning) message.reasoning_content = state.reasoning;
+        if (state.reasoning) msg.reasoning_content = state.reasoning;
         this.send(res, 200, {
           id: "venice-" + Date.now(),
           object: "chat.completion",
           created: Math.floor(Date.now() / 1000),
           model: logTag,
-          choices: [{ index: 0, message, finish_reason: finish }],
+          choices: [{ index: 0, message: msg, finish_reason: finish }],
           usage,
         });
         this.log(`✓ ${logTag} completed ${usage.completion_tokens}tok in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
@@ -503,10 +437,61 @@ class ApiServer {
       } else if (!res.headersSent) {
         const status = err.status === 401 ? 401 : err.status === 400 || err.status === 404 ? err.status : 502;
         this.apiError(res, status, err.message, err.status === 401 ? "authentication_error" : "upstream_error");
-      } else {
+      } else if (!res.writableEnded) {
         res.end();
       }
     }
+  }
+
+  /**
+   * Structural decision: retry this reply? (ported from the reference's
+   * shouldRetry) — nothing here reads the prose.
+   */
+  shouldRetry(message, lastRole, toolNames, state) {
+    if (state.serverLoop) return { retry: true, reason: "venice tool loop", reminder: REMINDERS.NATIVE_CALL_REMINDER };
+    if (isEmptyAnswer(message) && !message.brokenEnvelope) return { retry: true, reason: "empty reply", reminder: REMINDERS.EMPTY_RETRY_REMINDER };
+    if (message.brokenEnvelope && !message.tool_calls) return { retry: true, reason: "unreadable envelope", reminder: REMINDERS.BROKEN_ENVELOPE_REMINDER };
+    if (!message.sawEnvelope) return { retry: true, reason: "plain prose reply", reminder: REMINDERS.RETRY_REMINDER };
+    if (message.problems && message.problems.length) {
+      return {
+        retry: true,
+        reason: `invalid tool call (${message.problems.join("; ")})`,
+        reminder: `your last tool call(s) cannot be executed: ${message.problems.join("; ")}. Send the reply again with complete, valid tool calls. Available tools: ${toolNames.join(", ")}.`,
+      };
+    }
+    if (message.tool_calls) return { retry: false };
+    if (message.status === "continue") return { retry: true, reason: "status continue without a tool call", reminder: REMINDERS.CONTINUE_REMINDER };
+    if (lastRole === "user") {
+      if (message.status === "ask") return { retry: false };
+      return { retry: true, reason: "envelope without tool calls", reminder: REMINDERS.RETRY_REMINDER };
+    }
+    // After a tool result: done, ask, or no status at all. Only a reader of the
+    // conversation can tell a finished answer from a stop halfway.
+    return { retry: false, judge: true };
+  }
+
+  /**
+   * Picks between two model replies (ported from the reference's preferAnswer).
+   * Executable tool calls win; a non-empty answer beats an empty one; between
+   * two real answers the format-compliant one wins.
+   */
+  preferAnswer(candidate, current, { replaceAnswer = false } = {}) {
+    if (!candidate) return false;
+    const candidateOk = !!candidate.tool_calls && !(candidate.problems && candidate.problems.length);
+    const currentOk = !!(current && current.tool_calls) && !(current.problems && current.problems.length);
+    if (candidateOk !== currentOk) return candidateOk;
+    if (candidate.tool_calls && !(current && current.tool_calls)) return true;
+    if (!candidate.tool_calls && (current && current.tool_calls)) return false;
+    if (candidate.tool_calls && current && current.tool_calls) return false;
+    const candidateText = (candidate.content || "").trim();
+    const currentText = ((current && current.content) || "").trim();
+    if (candidateText && !currentText) return true;
+    if (!candidateText && currentText) return false;
+    if (candidate.brokenEnvelope !== (current && current.brokenEnvelope)) return !candidate.brokenEnvelope;
+    if (candidateText && currentText && candidate.sawEnvelope && !(current && current.sawEnvelope)) return true;
+    // asked for again because the first answer left the result out
+    if (replaceAnswer && candidateText && candidate.sawEnvelope && !(candidate.problems && candidate.problems.length)) return true;
+    return false;
   }
 }
 
