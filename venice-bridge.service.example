@@ -1,0 +1,19 @@
+[Unit]
+Description=Venice Bridge (local OpenAI-compatible API on 127.0.0.1:8717)
+Documentation=https://venice.ai
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=notify
+NotifyAccess=all
+WatchdogSec=90
+ExecStart=/home/hunter/.local/share/appimages/venice-bridge.AppImage
+Restart=always
+RestartSec=5
+Environment=XDG_SESSION_TYPE=wayland
+Environment=WAYLAND_DISPLAY=wayland-1
+Environment=DISPLAY=:0
+
+[Install]
+WantedBy=graphical-session.target

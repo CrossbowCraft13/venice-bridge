@@ -53,11 +53,29 @@ function log(line) {
   const stamped = `${new Date().toLocaleTimeString()} ${line}`;
   state.logs.push(stamped);
   if (state.logs.length > 400) state.logs.shift();
-  console.log(line);
+  // stdout may be a broken or blocked pipe (journal, scratch runners) — it
+  // must never take the app down or wedge the event loop. The persistent
+  // file append is the reliable sink.
+  try {
+    console.log(line);
+  } catch (e) {}
   try {
     fs.appendFileSync(app.getPath("userData") + "/bridge.log", new Date().toISOString() + " " + line + "\n");
   } catch (e) {}
   if (dashWin && !dashWin.isDestroyed()) dashWin.webContents.send("bridge:log", stamped);
+}
+
+/** systemd sd_notify. Node has no AF_UNIX datagram support, so shell out to
+ * systemd-notify — it reads NOTIFY_SOCKET from the inherited environment.
+ * Pings run on the main event loop: if the process is stopped (SIGSTOP) or
+ * the loop wedges, pings cease and systemd kills+restarts the service. */
+function sdNotify(msg) {
+  if (!process.env.NOTIFY_SOCKET) return;
+  try {
+    const { spawn } = require("child_process");
+    const args = msg === "READY=1" ? ["--ready"] : ["--watchdog"];
+    spawn("systemd-notify", args, { stdio: "ignore" }).unref();
+  } catch (e) {}
 }
 
 function broadcast() {
@@ -288,6 +306,8 @@ app.whenReady().then(async () => {
   });
   try {
     await apiServer.listen(PORT);
+    sdNotify("READY=1");
+    setInterval(() => sdNotify("WATCHDOG=1"), 15_000);
     log(`✓ OpenAI-compatible API on http://127.0.0.1:${PORT}/v1`);
   } catch (e) {
     log(`! could not bind port ${PORT}: ${e.message}`);
