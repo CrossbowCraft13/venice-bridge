@@ -20,6 +20,7 @@ function stubUpstream(scripts) {
 
 // server.js destructures runChat once at require time — bind an indirection
 // that always dispatches to the CURRENT script.
+let abortCount = 0;
 upstream.runChat = (win, vBody) => {
   const { scripts, calls } = currentScript || { scripts: [{ events: [] }], calls: [] };
   const script = scripts[Math.min(calls.length, scripts.length - 1)];
@@ -33,8 +34,11 @@ upstream.runChat = (win, vBody) => {
           yield { type: "response.output_text.delta", output_index: 0, delta: script.text };
         } else yield evt;
       }
+      if (script.slowMs) await new Promise((r) => setTimeout(r, script.slowMs));
     })(),
-    abort() {},
+    abort() {
+      abortCount++;
+    },
   };
 };
 
@@ -105,7 +109,13 @@ function fakeRes() {
       this.writableEnded = true;
       if (b) this.chunks.push(b);
     },
-    on() {},
+    _handlers: {},
+    on(evt, cb) {
+      (this._handlers[evt] = this._handlers[evt] || []).push(cb);
+    },
+    fire(evt, arg) {
+      for (const cb of this._handlers[evt] || []) cb(arg);
+    },
     body() {
       return this.chunks.join("");
     },
@@ -342,6 +352,50 @@ function chat(body) {
   assert(!(r instanceof Error), "no-tools empty threw: " + r);
   assert(JSON.parse(r.body()).choices[0].message.content.includes("direct answer"), "no-tools retry result missing");
   console.log("✓ no-tools empty reply retried in plain mode");
+
+  // 14. client disconnect mid-generation aborts the upstream job
+  const beforeAborts = abortCount;
+  stubUpstream([
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "message" } },
+        { type: "response.output_text.delta", output_index: 0, delta: "partial" },
+      ],
+      slowMs: 8000,
+    },
+  ]);
+  const dcRes = fakeRes();
+  const p14 = server.handleChat(fakeReq({ model: "m", stream: true, messages: [{ role: "user", content: "hi" }] }), dcRes, { model: "m", stream: true, messages: [{ role: "user", content: "hi" }] }).then(() => "done", (e) => e);
+  await new Promise((r) => setTimeout(r, 300));
+  dcRes.fire("close"); // client hangs up mid-generation
+  await p14;
+  assert(abortCount > beforeAborts, "upstream job not aborted on client disconnect");
+  console.log("✓ client disconnect aborts upstream job");
+
+  // 15. long buffered generation sends SSE keepalives
+  stubUpstream([
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "message" } },
+        { type: "response.output_text.delta", output_index: 0, delta: '{"content":"slow answer","status":"continue","tool_calls":[{"id":"c1","name":"read_file","arguments":{"path":"/x"}}]}' },
+      ],
+      slowMs: 7000,
+    },
+  ]);
+  r = await chat({ model: "m", stream: true, messages: [{ role: "user", content: "read /x" }], tools: TOOLS });
+  assert(!(r instanceof Error), "keepalive stream threw: " + r);
+  assert(r.body().includes(": keepalive"), "no SSE keepalive sent during long generation");
+  console.log("✓ SSE keepalive during long generation");
+
+  // 16. tiny turn budget: no runaway turns, marker fallback, no hang
+  process.env.VENICE_BRIDGE_MAX_TURN_MS = "5";
+  stubUpstream([spinScript, spinScript, spinScript, spinScript, spinScript]);
+  r = await chat({ model: "m", messages: [{ role: "user", content: "deploy" }], tools: TOOLS });
+  assert(!(r instanceof Error), "budget turn threw: " + r);
+  const bud = JSON.parse(r.body());
+  assert(bud.choices[0].message.content && bud.choices[0].message.content.length > 0, "budget turn empty");
+  delete process.env.VENICE_BRIDGE_MAX_TURN_MS;
+  console.log("✓ turn budget respected, no runaway");
 
   console.log("\nALL FLOW TESTS PASSED");
   process.exit(0);

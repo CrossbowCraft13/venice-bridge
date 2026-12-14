@@ -185,19 +185,25 @@ class ApiServer {
    * One upstream generation. Streams deltas when they are safe to forward
    * (never with tool emulation — the buffered text is parsed afterwards).
    * Sets state.serverLoop / state.nativeTools; aborts a spinning Venice tool
-   * loop unless stopServerLoop is false (the last retry runs to the end so the
-   * turn always gets an answer).
+   * loop unless stopServerLoop is false. `abortHandle.abort` is set as soon
+   * as the job exists so the caller can kill it on client disconnect;
+   * `deadline` (epoch ms) hard-caps the attempt, returning partial text.
    */
-  async attempt(win, vBody, res, { logTag, wantsStream, expectsTools, stopServerLoop = true }) {
-    const state = { text: "", reasoning: "", serverLoop: false, nativeTools: [] };
-    const eventCounts = {};
+  async attempt(win, vBody, res, { logTag, wantsStream, expectsTools, stopServerLoop = true, abortHandle = null, deadline = null }) {
+    const state = { text: "", reasoning: "", serverLoop: false, nativeTools: [], truncated: false };
     const itemTypes = new Map();
     const stepIds = new Set();
     const { events, abort } = runChat(win, vBody);
+    if (abortHandle) abortHandle.abort = abort;
 
     try {
       for await (const evt of events) {
-        eventCounts[evt.type || "?"] = (eventCounts[evt.type || "?"] || 0) + 1;
+        if (deadline && Date.now() > deadline) {
+          this.log(`~ ${logTag}: attempt hit its time budget (${state.text.length} chars so far) — stopping it`);
+          state.truncated = true;
+          abort();
+          break;
+        }
         switch (evt.type) {
           case "response.output_item.added": {
             if (evt.item && evt.item.type) {
@@ -318,18 +324,44 @@ class ApiServer {
     const t0 = Date.now();
     const logTag = openaiReq.model || modelId;
 
+    // A turn may never outlive this budget: when it fires, retries stop and
+    // partial text is delivered instead of a client-side timeout.
+    const MAX_TURN_MS = Number(process.env.VENICE_BRIDGE_MAX_TURN_MS || 180_000);
+    const deadline = t0 + MAX_TURN_MS;
+
     if (wantsStream) {
       res.writeHead(200, {
         "content-type": "text/event-stream",
         "cache-control": "no-cache",
         connection: "keep-alive",
+        "x-accel-buffering": "no",
         ...CORS,
       });
       res.write(": connected\n\n");
     }
 
+    let heartbeat = null;
     try {
-      const opts = { logTag, wantsStream, expectsTools };
+      // Kill the upstream job the moment the client gives up: a zombie
+      // generation holds Venice's single inference slot and makes every
+      // subsequent request queue behind it.
+      const abortHandle = { abort: null };
+      res.on("close", () => {
+        if (!res.writableEnded && abortHandle.abort) {
+          this.log(`~ ${logTag}: client gone — aborting upstream job`);
+          try {
+            abortHandle.abort();
+          } catch (e) {}
+        }
+      });
+      // Feed client inactivity timers while the (buffered) generation runs.
+      heartbeat = wantsStream
+        ? setInterval(() => {
+            if (!res.writableEnded && !res.destroyed) res.write(": keepalive\n\n");
+          }, 5000)
+        : null;
+
+      const opts = { logTag, wantsStream, expectsTools, deadline, abortHandle };
       let state = await this.attempt(win, body, res, opts);
       let message = expectsTools ? readEnvelope(state.text, toolNames) : { tool_calls: null, content: state.text, sawEnvelope: false, problems: [] };
 
@@ -353,6 +385,10 @@ class ApiServer {
           }
           if (!decision.retry) break;
           if (!decision.reason.startsWith("judge:") && formatRetries++ >= 2) break;
+          if (Date.now() > deadline) {
+            this.log(`~ ${logTag}: out of time budget — delivering what we have`);
+            break;
+          }
 
           this.log(`~ ${logTag}: ${decision.reason}, retrying`);
           const retryBody = withRetryReminder(body, decision.reminder);
@@ -402,6 +438,7 @@ class ApiServer {
             ...opts,
             expectsTools: false,
             stopServerLoop: false,
+            deadline: Math.min(deadline, Date.now() + 90_000),
           });
           if (plainState.text.trim()) {
             state = plainState;
@@ -434,6 +471,7 @@ class ApiServer {
         const retryState = await this.attempt(win, withRetryReminder(body, REMINDERS.PLAIN_EMPTY_REMINDER), res, {
           ...opts,
           stopServerLoop: false,
+          deadline: Math.min(deadline, Date.now() + 90_000),
         });
         if (retryState.text.trim()) {
           state = retryState;
@@ -509,6 +547,8 @@ class ApiServer {
       } else if (!res.writableEnded) {
         res.end();
       }
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
     }
   }
 
