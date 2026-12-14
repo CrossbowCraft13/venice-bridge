@@ -427,9 +427,42 @@ function judgeDecision(verdict) {
   return { retry: false };
 }
 
+/**
+ * The last-chance attempt: the envelope contract is dropped entirely. A model
+ * that keeps breaking the format (or spinning on Venice's native tools) can
+ * still write plain prose — this is what makes an empty reply essentially
+ * impossible as long as Venice returns any text at all.
+ */
+const LAST_CHANCE_PROMPT =
+  "IMPORTANT: For this reply only, forget any JSON envelope format and forget every tool. " +
+  "Respond in plain prose only. Never output JSON. If you were about to run a command or use a tool, " +
+  "say in one sentence what you would run, then still give your best possible answer from what you know.";
+const LAST_CHANCE_REMINDER =
+  "(format failure) Your previous replies were discarded because they broke the required reply format. " +
+  "Answer the user's last message now in plain text only — no JSON, no tool calls, no envelopes. " +
+  "Give your best answer with the information you have.";
+
+/** Build the last-chance body: no envelope instructions, no format reminders. */
+function withPlainRetry(request) {
+  const retry = JSON.parse(JSON.stringify(request));
+  let instr = retry.systemPrompt && retry.systemPrompt.instructions ? retry.systemPrompt.instructions : "";
+  instr = instr.replace(TOOL_PROMPT, "");
+  instr = instr.replace(/\n?Tool choice:[^\n]*/g, "");
+  instr = instr.replace(/\n?Available tools:\n[\s\S]*$/, "");
+  retry.systemPrompt = { instructions: (instr.trim() + "\n\n" + LAST_CHANCE_PROMPT).trim() };
+  retry.messages = (retry.messages || []).filter((m) => !String((m.content && m.content[0] && m.content[0].text) || "").startsWith("(format reminder)"));
+  retry.messages.push(vMessage("user", LAST_CHANCE_REMINDER));
+  return retry;
+}
+
+/** Reminder for a no-tools request that came back empty. */
+const PLAIN_EMPTY_REMINDER =
+  "(empty reply) Your previous reply contained no text at all. Reply now with a direct answer in plain text.";
+
 module.exports = {
   buildVeniceBody,
   withRetryReminder,
+  withPlainRetry,
   readEnvelope,
   isEmptyAnswer,
   sanitizeReplyText,
@@ -443,6 +476,7 @@ module.exports = {
     NATIVE_CALL_REMINDER,
     FAILURE_RETRY_REMINDER,
     RESULT_REMINDER,
+    PLAIN_EMPTY_REMINDER,
     EMPTY_MARKER,
   },
   approxTokens,

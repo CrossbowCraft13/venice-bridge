@@ -18,6 +18,7 @@ const { runChat, handleEventPost } = require("./upstream");
 const {
   buildVeniceBody,
   withRetryReminder,
+  withPlainRetry,
   readEnvelope,
   isEmptyAnswer,
   sanitizeReplyText,
@@ -392,10 +393,54 @@ class ApiServer {
           }
         }
 
-        // Never forward a blank assistant turn: it is invisible in the client.
+        // Last chance before an empty turn: drop the envelope contract and
+        // ask for plain prose. Runs to completion (its own native-tool loop
+        // is allowed to finish) so the turn always carries real text.
+        if (isEmptyAnswer(message)) {
+          this.log(`~ ${logTag}: all attempts empty — last-chance plain-text attempt`);
+          const plainState = await this.attempt(win, withPlainRetry(body), res, {
+            ...opts,
+            expectsTools: false,
+            stopServerLoop: false,
+          });
+          if (plainState.text.trim()) {
+            state = plainState;
+            // if the habitually-formatted model produced a clean envelope anyway,
+            // salvage its content instead of showing raw JSON
+            const salvaged = readEnvelope(plainState.text, toolNames);
+            const plainText = salvaged.content && salvaged.content.trim() && !salvaged.brokenEnvelope ? salvaged.content : plainState.text.trim();
+            message = {
+              tool_calls: null,
+              content: sanitizeReplyText(plainText),
+              sawEnvelope: true,
+              status: "done",
+              problems: [],
+              brokenEnvelope: false,
+            };
+            this.log(`  · ${logTag}: last-chance attempt produced ${plainText.length} chars`);
+          }
+        }
+
+        // Absolute fallback — only reachable if even the plain attempt
+        // returned nothing (e.g. upstream hard-failed mid-stream).
         if (isEmptyAnswer(message)) {
           const fallback = state.text.trim() ? sanitizeReplyText(state.text) : REMINDERS.EMPTY_MARKER;
           message.content = fallback || REMINDERS.EMPTY_MARKER;
+        }
+      } else if (!state.text.trim()) {
+        // No-tools request that came back blank: one plain retry, then the
+        // marker. (No envelope machinery involved.)
+        this.log(`~ ${logTag}: empty reply without tools — one plain retry`);
+        const retryState = await this.attempt(win, withRetryReminder(body, REMINDERS.PLAIN_EMPTY_REMINDER), res, {
+          ...opts,
+          stopServerLoop: false,
+        });
+        if (retryState.text.trim()) {
+          state = retryState;
+          message.content = retryState.text;
+        } else {
+          state.text = REMINDERS.EMPTY_MARKER;
+          message.content = REMINDERS.EMPTY_MARKER;
         }
       }
 

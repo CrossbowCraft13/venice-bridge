@@ -208,7 +208,9 @@ function chat(body) {
   r = await chat({ model: "m", messages: [{ role: "user", content: "read /x" }], tools: TOOLS });
   assert(!(r instanceof Error), "prose retry threw: " + r);
   const kept = JSON.parse(r.body()).choices[0].message.content;
-  assert(kept.includes("could read"), "first reply not kept, got: " + kept);
+  // prose is treated as a format failure; after retries the last-chance
+  // plain attempt supplies the final text — never empty, never a marker
+  assert(kept && kept.length > 0 && !kept.includes("(empty reply)"), "final reply not plain text, got: " + JSON.stringify(kept));
   // ...and when the retry IS better (envelope-compliant), it replaces
   stubUpstream([
     { events: ["__text"], text: "I could read the file if you want." },
@@ -294,6 +296,52 @@ function chat(body) {
   assert.equal(all.choices[0].finish_reason, "stop", "expected stop, got: " + JSON.stringify(all.choices[0]));
   assert(all.choices[0].message.content.includes("not available"), "degrade note missing: " + all.choices[0].message.content);
   console.log("✓ all-invalid calls degrade to text");
+
+  // 11. every envelope attempt spins and aborts: last-chance plain attempt recovers
+  const spinScript = {
+    events: [
+      { type: "response.output_item.added", output_index: 0, item: { type: "veniceai:tool_call_generation", id: "n1" } },
+      { type: "response.output_item.added", output_index: 1, item: { type: "veniceai:tool_call_generation", id: "n2" } },
+      { type: "response.output_item.added", output_index: 2, item: { type: "veniceai:tool_call_generation", id: "n3" } },
+      { type: "response.output_item.added", output_index: 3, item: { type: "veniceai:tool_call_generation", id: "n4" } },
+    ],
+  };
+  stubUpstream([
+    spinScript, spinScript, spinScript, // initial + 2 spin retries
+    { events: ["__text"], text: "I wanted to run the deploy command, but here is my best answer: it is done." }, // last chance
+  ]);
+  r = await chat({ model: "m", messages: [{ role: "user", content: "deploy" }], tools: TOOLS });
+  assert(!(r instanceof Error), "spin-out threw: " + r);
+  const spun = JSON.parse(r.body());
+  assert.equal(spun.choices[0].finish_reason, "stop", "spin-out should end as text");
+  assert(spun.choices[0].message.content.includes("best answer"), "last-chance text missing: " + JSON.stringify(spun.choices[0].message.content));
+  assert(!spun.choices[0].message.content.includes("(empty reply)"), "marker leaked to client");
+  console.log("✓ spin-out recovered by last-chance plain attempt");
+
+  // 12. last-chance model answers in envelope habit anyway: content salvaged
+  stubUpstream([
+    spinScript, spinScript, spinScript,
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "message" } },
+        { type: "response.output_text.delta", output_index: 0, delta: '{"content":"the deploy succeeded","status":"done","tool_calls":[]}' },
+      ],
+    },
+  ]);
+  r = await chat({ model: "m", messages: [{ role: "user", content: "deploy" }], tools: TOOLS });
+  assert(!(r instanceof Error), "salvage threw: " + r);
+  assert(JSON.parse(r.body()).choices[0].message.content.includes("deploy succeeded"), "envelope content not salvaged");
+  console.log("✓ last-chance envelope habit salvaged as content");
+
+  // 13. no-tools request comes back empty: plain retry answers
+  stubUpstream([
+    { events: [{ type: "response.output_item.added", output_index: 0, item: { type: "message" } }, { type: "response.output_text.delta", output_index: 0, delta: "" }] },
+    { events: ["__text"], text: "Here is the direct answer you asked for." },
+  ]);
+  r = await chat({ model: "m", messages: [{ role: "user", content: "hello" }] });
+  assert(!(r instanceof Error), "no-tools empty threw: " + r);
+  assert(JSON.parse(r.body()).choices[0].message.content.includes("direct answer"), "no-tools retry result missing");
+  console.log("✓ no-tools empty reply retried in plain mode");
 
   console.log("\nALL FLOW TESTS PASSED");
   process.exit(0);
