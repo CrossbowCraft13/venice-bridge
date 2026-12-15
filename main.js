@@ -29,6 +29,9 @@ const MIDDLEFACE_VERSION = process.env.VENICE_WEB_MIDDLEFACE || "0.1.1128";
 const REQUIRED_KEY = process.env.VENICE_BRIDGE_KEY || null;
 const VENICE_URL = "https://venice.ai";
 
+// Parallel instances (tests) get their own profile via this override
+if (process.env.VENICE_BRIDGE_USER_DATA) app.setPath("userData", process.env.VENICE_BRIDGE_USER_DATA);
+
 // Single instance
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -265,12 +268,156 @@ function showDashboard() {
   broadcast();
 }
 
+/* ------------------------------------------------------------------ *
+ * Built-in chat — an opencode agent whose provider is this bridge.
+ *
+ * Each message spawns `opencode run` with a dedicated config that pins the
+ * Venice provider (auto-connected by construction). Sessions persist across
+ * app restarts via opencode's own session ids; the conversation streams to
+ * the chat window line by line as the agent works.
+ * ------------------------------------------------------------------ */
+
+let chatWin = null;
+const chat = { child: null, sessionId: null, busy: false };
+
+const ANSI_RE = /[\u001B\u009B][[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*[A-HJKSTfg-lmnprstuz]|\b[A-Z]|.)/g;
+const stripAnsi = (s) => s.replace(ANSI_RE, "");
+
+function chatWorkspace() {
+  return process.env.VENICE_BRIDGE_WORKSPACE || path.join(app.getPath("home"), "Work");
+}
+
+function chatSendTo(channel, payload) {
+  if (chatWin && !chatWin.isDestroyed()) chatWin.webContents.send(channel, payload);
+}
+
+function newestSessionId() {
+  try {
+    const out = require("child_process").execSync("opencode session list", {
+      cwd: chatWorkspace(),
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    return (out.match(/ses_[a-z0-9]+/) || [null])[0];
+  } catch (e) {
+    return null;
+  }
+}
+
+function stopChatChild() {
+  if (chat.child) {
+    try {
+      chat.child.kill("SIGTERM");
+    } catch (e) {}
+    chat.child = null;
+  }
+  chat.busy = false;
+}
+
+async function chatSend(text, model) {
+  if (chat.busy) return { ok: false, error: "already running — stop it or wait" };
+  const prompt = String(text || "").trim();
+  if (!prompt) return { ok: false, error: "empty message" };
+  const modelId = resolveModelId(model) || DEFAULT_MODEL;
+  const args = ["run", "-m", `venice-local/${modelId}`];
+  if (chat.sessionId) args.push("-s", chat.sessionId);
+  args.push(prompt);
+
+  chat.busy = true;
+  chatSendTo("chat:started", { model: modelId });
+
+  const isNew = !chat.sessionId;
+  await new Promise((resolve) => {
+    const child = require("child_process").spawn("opencode", args, {
+      cwd: chatWorkspace(),
+      env: {
+        ...process.env,
+        OPENCODE_CONFIG: path.join(app.getPath("userData"), "opencode-chat.json"),
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    chat.child = child;
+    let pending = "";
+    child.stdout.on("data", (buf) => {
+      pending += buf.toString("utf8");
+      const lines = pending.split("\n");
+      pending = lines.pop();
+      for (const line of lines) chatSendTo("chat:chunk", { kind: "text", text: stripAnsi(line) + "\n" });
+    });
+    // stderr carries the run header and the agent's tool activity
+    let epending = "";
+    child.stderr.on("data", (buf) => {
+      epending += buf.toString("utf8");
+      const lines = epending.split("\n");
+      epending = lines.pop();
+      for (const line of lines) {
+        const clean = stripAnsi(line).trim();
+        if (!clean || /^(>|❯)\s*build/.test(clean)) continue; // run header
+        chatSendTo("chat:chunk", { kind: "tool", text: clean });
+      }
+    });
+    child.on("error", (e) => {
+      chatSendTo("chat:chunk", { kind: "err", text: `opencode failed to start: ${e.message}` });
+      resolve();
+    });
+    child.on("close", (code) => {
+      if (pending.trim()) chatSendTo("chat:chunk", { kind: "text", text: stripAnsi(pending) + "\n" });
+      chat.child = null;
+      chat.busy = false;
+      if (code === 0 && isNew) chat.sessionId = newestSessionId();
+      chatSendTo("chat:done", { code, sessionId: chat.sessionId });
+      resolve();
+    });
+  });
+  return { ok: true };
+}
+
+function writeChatConfig() {
+  const cfg = {
+    $schema: "https://opencode.ai/config.json",
+    model: `venice-local/${DEFAULT_MODEL}`,
+    small_model: `venice-local/${DEFAULT_MODEL}`,
+    share: "disabled",
+    autoupdate: false,
+  };
+  fs.writeFileSync(path.join(app.getPath("userData"), "opencode-chat.json"), JSON.stringify(cfg, null, 2));
+}
+
+function openChat() {
+  if (chatWin && !chatWin.isDestroyed()) {
+    chatWin.show();
+    chatWin.focus();
+    return;
+  }
+  writeChatConfig();
+  try {
+    fs.mkdirSync(chatWorkspace(), { recursive: true });
+  } catch (e) {}
+  chatWin = new BrowserWindow({
+    width: 980,
+    height: 780,
+    title: "Venice Bridge — Chat",
+    autoHideMenuBar: true,
+    backgroundColor: "#101014",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  chatWin.loadFile(path.join(__dirname, "renderer", "chat.html"));
+  chatWin.on("closed", () => {
+    chatWin = null;
+  });
+}
+
 function createTray() {
   const icon = nativeImage.createFromPath(path.join(__dirname, "assets", "tray.png"));
   tray = new Tray(icon.resize({ width: 22, height: 22 }));
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: "Open Dashboard", click: showDashboard },
+      { label: "Open Chat", click: openChat },
       { label: "Sign in to Venice…", click: showSignIn },
       { type: "separator" },
       {
@@ -296,6 +443,7 @@ app.whenReady().then(async () => {
   createDashboard();
   createBridgeWindow();
   startAuthPolling();
+  if (process.env.VENICE_BRIDGE_OPEN_CHAT === "1") setTimeout(openChat, 3000);
 
   apiServer = new ApiServer({
     getBridgeWindow: () => (bridgeWin && !bridgeWin.isDestroyed() ? bridgeWin : null),
@@ -322,6 +470,7 @@ app.on("window-all-closed", () => {
 });
 app.on("before-quit", () => {
   app.isQuitting = true;
+  stopChatChild();
 });
 
 ipcMain.handle("bridge:getState", () => ({
@@ -348,3 +497,21 @@ ipcMain.handle("bridge:refreshModels", async () => {
   return state.liveModels.length;
 });
 ipcMain.handle("bridge:copyCurl", () => `curl http://127.0.0.1:${PORT}/v1/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer venice" -d '{"model":"${DEFAULT_MODEL}","messages":[{"role":"user","content":"Hello!"}]}'`);
+
+/* built-in chat */
+ipcMain.handle("bridge:openChat", () => openChat());
+ipcMain.handle("chat:send", (_e, text, model) => chatSend(text, model));
+ipcMain.handle("chat:stop", () => {
+  stopChatChild();
+  return true;
+});
+ipcMain.handle("chat:new", () => {
+  if (chat.busy) return { ok: false, error: "stop the current reply first" };
+  chat.sessionId = null;
+  return { ok: true };
+});
+ipcMain.handle("chat:state", () => ({ busy: chat.busy, sessionId: chat.sessionId }));
+ipcMain.handle("chat:models", () => {
+  const ids = (state.liveModels.length ? state.liveModels : Object.entries(MODELS).map(([id]) => ({ id }))).map((m) => m.id);
+  return ids;
+});

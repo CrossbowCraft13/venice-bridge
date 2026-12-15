@@ -22,6 +22,7 @@ function applyState(s) {
 }
 
 document.getElementById("signIn").addEventListener("click", () => window.bridgeApi.signIn());
+document.getElementById("openChat").addEventListener("click", () => window.bridgeApi.openChat());
 document.getElementById("showBrowser").addEventListener("click", () => window.bridgeApi.openBrowser());
 document.getElementById("refresh").addEventListener("click", () => window.bridgeApi.refreshModels());
 document.getElementById("copyCurl").addEventListener("click", async (e) => {

@@ -2,10 +2,21 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("bridgeApi", {
   getState: () => ipcRenderer.invoke("bridge:getState"),
+  openChat: () => ipcRenderer.invoke("bridge:openChat"),
   signIn: () => ipcRenderer.invoke("bridge:signIn"),
   openBrowser: () => ipcRenderer.invoke("bridge:openBrowser"),
   refreshModels: () => ipcRenderer.invoke("bridge:refreshModels"),
   copyCurl: () => ipcRenderer.invoke("bridge:copyCurl"),
   onState: (cb) => ipcRenderer.on("bridge:state", (_e, s) => cb(s)),
   onLog: (cb) => ipcRenderer.on("bridge:log", (_e, line) => cb(line)),
+  // built-in chat (opencode agent, auto-connected to this bridge)
+  chatSend: (text, model) => ipcRenderer.invoke("chat:send", text, model),
+  chatStop: () => ipcRenderer.invoke("chat:stop"),
+  chatNew: () => ipcRenderer.invoke("chat:new"),
+  chatState: () => ipcRenderer.invoke("chat:state"),
+  chatModels: () => ipcRenderer.invoke("chat:models"),
+  onChatChunk: (cb) => ipcRenderer.on("chat:chunk", (_e, p) => cb(p)),
+  onChatErr: (cb) => ipcRenderer.on("chat:err", (_e, p) => cb(p)),
+  onChatDone: (cb) => ipcRenderer.on("chat:done", (_e, p) => cb(p)),
+  onChatStarted: (cb) => ipcRenderer.on("chat:started", (_e, p) => cb(p)),
 });
