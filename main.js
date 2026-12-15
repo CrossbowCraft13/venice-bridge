@@ -222,7 +222,19 @@ function createBridgeWindow() {
       bridgeWin.hide();
     }
   });
-  bridgeWin.loadURL(VENICE_URL).catch((e) => log(`! could not load venice.ai: ${e.message}`));
+  // the network may not be up yet (boot); retry with backoff
+  (async () => {
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      try {
+        await bridgeWin.loadURL(VENICE_URL);
+        return;
+      } catch (e) {
+        log(`! venice.ai load attempt ${attempt}/5 failed: ${e.message}`);
+        if (attempt < 5) await new Promise((r) => setTimeout(r, 6000 * attempt));
+      }
+    }
+    log("! giving up loading venice.ai — use 'Show browser' on the dashboard and reload");
+  })();
 }
 
 async function showSignIn() {
@@ -345,6 +357,7 @@ async function chatSend(text, model) {
       for (const line of lines) chatSendTo("chat:chunk", { kind: "text", text: stripAnsi(line) + "\n" });
     });
     // stderr carries the run header and the agent's tool activity
+    const errTail = [];
     let epending = "";
     child.stderr.on("data", (buf) => {
       epending += buf.toString("utf8");
@@ -353,6 +366,8 @@ async function chatSend(text, model) {
       for (const line of lines) {
         const clean = stripAnsi(line).trim();
         if (!clean || /^(>|❯)\s*build/.test(clean)) continue; // run header
+        errTail.push(clean);
+        if (errTail.length > 10) errTail.shift();
         chatSendTo("chat:chunk", { kind: "tool", text: clean });
       }
     });
@@ -365,6 +380,12 @@ async function chatSend(text, model) {
       chat.child = null;
       chat.busy = false;
       if (code === 0 && isNew) chat.sessionId = newestSessionId();
+      if (code !== 0) {
+        // surface the real cause in both the chat window and the bridge log
+        const cause = (errTail.filter(Boolean).slice(-2).join(" | ") || `exit code ${code}`).slice(0, 300);
+        log(`✗ chat: opencode exit ${code}: ${cause}`);
+        chatSendTo("chat:chunk", { kind: "err", text: `opencode failed: ${cause}` });
+      }
       chatSendTo("chat:done", { code, sessionId: chat.sessionId });
       resolve();
     });
@@ -458,7 +479,10 @@ app.whenReady().then(async () => {
     setInterval(() => sdNotify("WATCHDOG=1"), 15_000);
     log(`✓ OpenAI-compatible API on http://127.0.0.1:${PORT}/v1`);
   } catch (e) {
-    log(`! could not bind port ${PORT}: ${e.message}`);
+    log(`! could not bind port ${PORT}: ${e.message} — another instance owns it; exiting so it can serve`);
+    // The single-instance lock has already focused the running instance's UI.
+    app.exit(0);
+    return;
   }
 
   setTimeout(queryPage, 2500);
