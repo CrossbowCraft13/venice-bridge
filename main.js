@@ -10,7 +10,7 @@ const { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage } = require(
 const path = require("path");
 const fs = require("fs");
 const { ApiServer } = require("./server");
-const { MODELS, DEFAULT_MODEL, resolveModelId } = require("./models");
+const { MODELS, resolveModelId } = require("./models");
 
 const PORT = Number(process.env.VENICE_BRIDGE_PORT || 8717);
 
@@ -330,7 +330,13 @@ async function chatSend(text, model) {
   if (chat.busy) return { ok: false, error: "already running — stop it or wait" };
   const prompt = String(text || "").trim();
   if (!prompt) return { ok: false, error: "empty message" };
-  const modelId = resolveModelId(model) || DEFAULT_MODEL;
+  // No default model: the model picked in the chat window is the one that
+  // runs, or the send fails loudly instead of silently switching models.
+  const modelId = resolveModelId(model, state.liveModels.map((m) => m.id));
+  if (!modelId) {
+    return { ok: false, error: model ? `unknown model: ${model}` : "pick a model in the dropdown first" };
+  }
+  writeChatConfig(modelId);
   const args = ["run", "-m", `venice-local/${modelId}`];
   if (chat.sessionId) args.push("-s", chat.sessionId);
   args.push(prompt);
@@ -393,14 +399,16 @@ async function chatSend(text, model) {
   return { ok: true };
 }
 
-function writeChatConfig() {
+function writeChatConfig(modelId) {
+  // No default model: every run pins its model with -m from the chat window's
+  // dropdown; small tasks (session titles, summaries) ride along on whatever
+  // the user picked for the current send.
   const cfg = {
     $schema: "https://opencode.ai/config.json",
-    model: `venice-local/${DEFAULT_MODEL}`,
-    small_model: `venice-local/${DEFAULT_MODEL}`,
     share: "disabled",
     autoupdate: false,
   };
+  if (modelId) cfg.small_model = `venice-local/${modelId}`;
   fs.writeFileSync(path.join(app.getPath("userData"), "opencode-chat.json"), JSON.stringify(cfg, null, 2));
 }
 
@@ -410,7 +418,6 @@ function openChat() {
     chatWin.focus();
     return;
   }
-  writeChatConfig();
   try {
     fs.mkdirSync(chatWorkspace(), { recursive: true });
   } catch (e) {}
@@ -504,7 +511,6 @@ ipcMain.handle("bridge:getState", () => ({
   bridgeReady: state.bridgeReady,
   port: PORT,
   modelCount: state.liveModels.length || Object.keys(MODELS).length,
-  defaultModel: DEFAULT_MODEL,
   logs: state.logs.slice(-100),
 }));
 ipcMain.handle("bridge:signIn", () => {
@@ -520,7 +526,11 @@ ipcMain.handle("bridge:refreshModels", async () => {
   await refreshModels().catch(() => {});
   return state.liveModels.length;
 });
-ipcMain.handle("bridge:copyCurl", () => `curl http://127.0.0.1:${PORT}/v1/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer venice" -d '{"model":"${DEFAULT_MODEL}","messages":[{"role":"user","content":"Hello!"}]}'`);
+ipcMain.handle("bridge:copyCurl", () => {
+  // example uses a model that actually exists right now, never a hardcoded default
+  const example = (state.liveModels[0] && state.liveModels[0].id) || Object.keys(MODELS)[0];
+  return `curl http://127.0.0.1:${PORT}/v1/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer venice" -d '{"model":"${example}","messages":[{"role":"user","content":"Hello!"}]}'`;
+});
 
 /* built-in chat */
 ipcMain.handle("bridge:openChat", () => openChat());

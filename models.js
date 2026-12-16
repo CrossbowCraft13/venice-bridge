@@ -25,23 +25,32 @@ const MODELS = {
   "e2ee-qwen3-vl-30b-a3b-p": { name: "Qwen3 VL 30B A3B TEE (web)", context: 128000, output: 4096, reasoning: false, vision: true },
 };
 
-const DEFAULT_MODEL = "deepseek-v4-1-flash-free";
-
-/** Normalize client model names ("GLM 5.2", "deepseek-v4-1-flash", ...) to web ids. */
-function resolveModelId(requested) {
-  if (!requested || typeof requested !== "string") return DEFAULT_MODEL;
+/**
+ * Normalize client model names ("GLM 5.2", "deepseek-v4-1-flash", ...) to web
+ * ids. `extraIds` are the ids from the live catalogue — a model picked in the
+ * chat window must resolve to itself, so those win first. Returns null when
+ * nothing matches: there is no default model to fall back to.
+ */
+function resolveModelId(requested, extraIds) {
+  if (!requested || typeof requested !== "string") return null;
   const id = requested.trim();
+  if (!id) return null;
+  const live = Array.isArray(extraIds) ? extraIds : [];
+  if (live.includes(id)) return id;
   if (MODELS[id]) return id;
   const stripped = id.replace(/\s*\(web\)\s*$/i, "").toLowerCase().replace(/\s+/g, "-");
-  if (MODELS[stripped]) return stripped;
+  const loose = stripped.replace(/\.(\d+)/g, "-$1").replace(/-free$/, "");
+  for (const candidate of [stripped, loose]) {
+    if (live.includes(candidate)) return candidate;
+    if (MODELS[candidate]) return candidate;
+  }
   for (const [key, meta] of Object.entries(MODELS)) {
     if (meta.name.toLowerCase().replace(/\s*\(web\)\s*$/i, "") === id.toLowerCase()) return key;
   }
-  const loose = stripped.replace(/\.(\d+)/g, "-$1").replace(/-free$/, "");
   for (const key of Object.keys(MODELS)) {
     if (key === loose || key.replace(/-free$/, "") === loose) return key;
   }
   return null;
 }
 
-module.exports = { MODELS, DEFAULT_MODEL, resolveModelId };
+module.exports = { MODELS, resolveModelId };

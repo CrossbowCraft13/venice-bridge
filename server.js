@@ -26,7 +26,7 @@ const {
   judgeDecision,
   REMINDERS,
 } = require("./translate");
-const { MODELS, DEFAULT_MODEL, resolveModelId } = require("./models");
+const { MODELS, resolveModelId } = require("./models");
 
 const HOST = "127.0.0.1";
 const CORS = {
@@ -317,7 +317,12 @@ class ApiServer {
       return this.apiError(res, 400, "messages is required", "invalid_request_error");
     }
 
-    const modelId = resolveModelId(openaiReq.model) || DEFAULT_MODEL;
+    // No default model: resolve what the client asked for (live catalogue
+    // first), pass unrecognized ids through for Venice to validate, and
+    // reject requests without a model at all.
+    const liveIds = (this.deps.getLiveModels() || []).map((m) => m.id);
+    const modelId = resolveModelId(openaiReq.model, liveIds) || (openaiReq.model || "").trim();
+    if (!modelId) return this.apiError(res, 400, "model is required", "invalid_request_error");
     const { expectsTools, toolNames, body } = buildVeniceBody(openaiReq);
     body.modelId = modelId;
     const wantsStream = !!openaiReq.stream;
@@ -379,7 +384,7 @@ class ApiServer {
           if (decision.judge) {
             if (judged >= 2) break;
             judged++;
-            const verdict = await this.judge(win, buildJudgeRequest(body, message, resolveModelId(JUDGE_MODEL) || DEFAULT_MODEL));
+            const verdict = await this.judge(win, buildJudgeRequest(body, message, resolveModelId(JUDGE_MODEL, liveIds) || modelId));
             if (verdict) this.log(`  · ${logTag}: judge: ${verdict}`);
             decision = judgeDecision(verdict);
           }
