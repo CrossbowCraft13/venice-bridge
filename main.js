@@ -290,7 +290,7 @@ function showDashboard() {
  * ------------------------------------------------------------------ */
 
 let chatWin = null;
-const chat = { child: null, sessionId: null, busy: false };
+const chat = { child: null, busy: false };
 
 const ANSI_RE = /[\u001B\u009B][[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*[A-HJKSTfg-lmnprstuz]|\b[A-Z]|.)/g;
 const stripAnsi = (s) => s.replace(ANSI_RE, "");
@@ -299,14 +299,67 @@ function chatWorkspace() {
   return process.env.VENICE_BRIDGE_WORKSPACE || path.join(app.getPath("home"), "Work");
 }
 
+/* --- projects & chats ------------------------------------------------
+ * A project is a workspace directory; a chat is one opencode session in
+ * it. The store persists in userData and is broadcast to the chat window
+ * on every change. */
+
+let chatStore = null;
+
+function chatStorePath() {
+  return path.join(app.getPath("userData"), "chat-projects.json");
+}
+
+function loadChatStore() {
+  if (chatStore) return chatStore;
+  try {
+    chatStore = JSON.parse(fs.readFileSync(chatStorePath(), "utf8"));
+  } catch (e) {
+    chatStore = { activeProjectId: null, projects: [] };
+  }
+  if (!Array.isArray(chatStore.projects)) chatStore.projects = [];
+  // first run: a default project on the default workspace
+  if (!chatStore.projects.length) {
+    const proj = {
+      id: chatUid(),
+      name: "Work",
+      dir: chatWorkspace(),
+      activeChatId: null,
+      chats: [{ id: chatUid(), title: "New chat", sessionId: null, createdAt: Date.now() }],
+    };
+    proj.activeChatId = proj.chats[0].id;
+    chatStore.projects.push(proj);
+    chatStore.activeProjectId = proj.id;
+  }
+  return chatStore;
+}
+
+function saveChatStore() {
+  try {
+    fs.writeFileSync(chatStorePath(), JSON.stringify(chatStore, null, 2));
+  } catch (e) {}
+  if (chatWin && !chatWin.isDestroyed()) chatWin.webContents.send("chat:store", chatStore);
+}
+
+function chatUid() {
+  return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+}
+
+function activeChatOf(store) {
+  const project = store.projects.find((p) => p.id === store.activeProjectId);
+  if (!project) return { project: null, target: null };
+  const target = project.chats.find((c) => c.id === project.activeChatId) || null;
+  return { project, target };
+}
+
 function chatSendTo(channel, payload) {
   if (chatWin && !chatWin.isDestroyed()) chatWin.webContents.send(channel, payload);
 }
 
-function newestSessionId() {
+function newestSessionId(cwd) {
   try {
     const out = require("child_process").execSync("opencode session list", {
-      cwd: chatWorkspace(),
+      cwd: cwd || chatWorkspace(),
       encoding: "utf8",
       timeout: 15_000,
     });
@@ -336,18 +389,32 @@ async function chatSend(text, model) {
   if (!modelId) {
     return { ok: false, error: model ? `unknown model: ${model}` : "pick a model in the dropdown first" };
   }
+  const store = loadChatStore();
+  const { project, target } = activeChatOf(store);
+  if (!project) return { ok: false, error: "create a project first" };
+  let targetChat = target;
+  if (!targetChat) {
+    targetChat = { id: chatUid(), title: "New chat", sessionId: null, createdAt: Date.now() };
+    project.chats.unshift(targetChat);
+  }
+  project.activeChatId = targetChat.id;
+  if (!targetChat.title || targetChat.title === "New chat") targetChat.title = prompt.slice(0, 72);
+  saveChatStore();
+
   writeChatConfig(modelId);
   const args = ["run", "-m", `venice-local/${modelId}`];
-  if (chat.sessionId) args.push("-s", chat.sessionId);
+  if (targetChat.sessionId) args.push("-s", targetChat.sessionId);
   args.push(prompt);
 
   chat.busy = true;
-  chatSendTo("chat:started", { model: modelId });
+  chatSendTo("chat:started", { model: modelId, projectId: project.id, chatId: targetChat.id });
 
-  const isNew = !chat.sessionId;
+  const chatId = targetChat.id;
+  const projectId = project.id;
+  const isNew = !targetChat.sessionId;
   await new Promise((resolve) => {
     const child = require("child_process").spawn("opencode", args, {
-      cwd: chatWorkspace(),
+      cwd: project.dir,
       env: {
         ...process.env,
         OPENCODE_CONFIG: path.join(app.getPath("userData"), "opencode-chat.json"),
@@ -360,7 +427,7 @@ async function chatSend(text, model) {
       pending += buf.toString("utf8");
       const lines = pending.split("\n");
       pending = lines.pop();
-      for (const line of lines) chatSendTo("chat:chunk", { kind: "text", text: stripAnsi(line) + "\n" });
+      for (const line of lines) chatSendTo("chat:chunk", { chatId, kind: "text", text: stripAnsi(line) + "\n" });
     });
     // stderr carries the run header and the agent's tool activity
     const errTail = [];
@@ -374,25 +441,31 @@ async function chatSend(text, model) {
         if (!clean || /^(>|❯)\s*build/.test(clean)) continue; // run header
         errTail.push(clean);
         if (errTail.length > 10) errTail.shift();
-        chatSendTo("chat:chunk", { kind: "tool", text: clean });
+        chatSendTo("chat:chunk", { chatId, kind: "tool", text: clean });
       }
     });
     child.on("error", (e) => {
-      chatSendTo("chat:chunk", { kind: "err", text: `opencode failed to start: ${e.message}` });
+      chatSendTo("chat:chunk", { chatId, kind: "err", text: `opencode failed to start: ${e.message}` });
       resolve();
     });
     child.on("close", (code) => {
-      if (pending.trim()) chatSendTo("chat:chunk", { kind: "text", text: stripAnsi(pending) + "\n" });
+      if (pending.trim()) chatSendTo("chat:chunk", { chatId, kind: "text", text: stripAnsi(pending) + "\n" });
       chat.child = null;
       chat.busy = false;
-      if (code === 0 && isNew) chat.sessionId = newestSessionId();
+      const store = loadChatStore();
+      const doneProject = store.projects.find((p) => p.id === projectId);
+      const doneChat = doneProject && doneProject.chats.find((c) => c.id === chatId);
+      if (code === 0 && isNew && doneChat && !doneChat.sessionId) {
+        doneChat.sessionId = newestSessionId(doneProject.dir);
+        saveChatStore();
+      }
       if (code !== 0) {
         // surface the real cause in both the chat window and the bridge log
         const cause = (errTail.filter(Boolean).slice(-2).join(" | ") || `exit code ${code}`).slice(0, 300);
         log(`✗ chat: opencode exit ${code}: ${cause}`);
-        chatSendTo("chat:chunk", { kind: "err", text: `opencode failed: ${cause}` });
+        chatSendTo("chat:chunk", { chatId, kind: "err", text: `opencode failed: ${cause}` });
       }
-      chatSendTo("chat:done", { code, sessionId: chat.sessionId });
+      chatSendTo("chat:done", { code, chatId, sessionId: doneChat ? doneChat.sessionId : null });
       resolve();
     });
   });
@@ -422,11 +495,13 @@ function openChat() {
     fs.mkdirSync(chatWorkspace(), { recursive: true });
   } catch (e) {}
   chatWin = new BrowserWindow({
-    width: 980,
-    height: 780,
+    width: 1180,
+    height: 820,
+    minWidth: 720,
+    minHeight: 520,
     title: "Venice Bridge — Chat",
     autoHideMenuBar: true,
-    backgroundColor: "#101014",
+    backgroundColor: "#141414",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -539,12 +614,73 @@ ipcMain.handle("chat:stop", () => {
   stopChatChild();
   return true;
 });
-ipcMain.handle("chat:new", () => {
+ipcMain.handle("chat:projects", () => loadChatStore());
+ipcMain.handle("chat:createProject", (_e, name, dir) => {
+  const clean = String(name || "").trim().slice(0, 60);
+  if (!clean) return { ok: false, error: "project name is required" };
+  const store = loadChatStore();
+  let target = String(dir || "").trim() || path.join(chatWorkspace(), clean.replace(/[^\w.-]+/gi, "-"));
+  try {
+    target = path.resolve(target.replace(/^~(?=$|\/)/, app.getPath("home")));
+    fs.mkdirSync(target, { recursive: true });
+  } catch (e) {
+    return { ok: false, error: `cannot create directory: ${e.message}` };
+  }
+  const project = {
+    id: chatUid(),
+    name: clean,
+    dir: target,
+    activeChatId: null,
+    chats: [{ id: chatUid(), title: "New chat", sessionId: null, createdAt: Date.now() }],
+  };
+  project.activeChatId = project.chats[0].id;
+  store.projects.push(project);
+  store.activeProjectId = project.id;
+  saveChatStore();
+  return { ok: true, projectId: project.id };
+});
+ipcMain.handle("chat:deleteProject", (_e, id) => {
   if (chat.busy) return { ok: false, error: "stop the current reply first" };
-  chat.sessionId = null;
+  const store = loadChatStore();
+  store.projects = store.projects.filter((p) => p.id !== id);
+  if (store.activeProjectId === id) {
+    const next = store.projects[store.projects.length - 1];
+    store.activeProjectId = next ? next.id : null;
+  }
+  saveChatStore();
   return { ok: true };
 });
-ipcMain.handle("chat:state", () => ({ busy: chat.busy, sessionId: chat.sessionId }));
+ipcMain.handle("chat:createChat", (_e, projectId) => {
+  if (chat.busy) return { ok: false, error: "stop the current reply first" };
+  const store = loadChatStore();
+  const project = store.projects.find((p) => p.id === (projectId || store.activeProjectId));
+  if (!project) return { ok: false, error: "no such project" };
+  const fresh = { id: chatUid(), title: "New chat", sessionId: null, createdAt: Date.now() };
+  project.chats.unshift(fresh);
+  project.activeChatId = fresh.id;
+  store.activeProjectId = project.id;
+  saveChatStore();
+  return { ok: true, chatId: fresh.id };
+});
+ipcMain.handle("chat:deleteChat", (_e, projectId, chatId) => {
+  if (chat.busy) return { ok: false, error: "stop the current reply first" };
+  const store = loadChatStore();
+  const project = store.projects.find((p) => p.id === projectId);
+  if (!project) return { ok: false, error: "no such project" };
+  project.chats = project.chats.filter((c) => c.id !== chatId);
+  if (project.activeChatId === chatId) project.activeChatId = project.chats[0] ? project.chats[0].id : null;
+  saveChatStore();
+  return { ok: true };
+});
+ipcMain.handle("chat:select", (_e, projectId, chatId) => {
+  const store = loadChatStore();
+  if (projectId && store.projects.some((p) => p.id === projectId)) store.activeProjectId = projectId;
+  const project = store.projects.find((p) => p.id === store.activeProjectId);
+  if (chatId && project && project.chats.some((c) => c.id === chatId)) project.activeChatId = chatId;
+  saveChatStore();
+  return { ok: true };
+});
+ipcMain.handle("chat:state", () => ({ busy: chat.busy }));
 ipcMain.handle("chat:models", () => {
   const ids = (state.liveModels.length ? state.liveModels : Object.entries(MODELS).map(([id]) => ({ id }))).map((m) => m.id);
   return ids;

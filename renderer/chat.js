@@ -1,115 +1,323 @@
-/* chat.js — renderer for the built-in opencode chat. */
-const log = document.getElementById("log");
+/* chat.js — renderer for the built-in opencode chat: projects → chats →
+ * one streaming thread each, DeepAI Code style. */
+const log = document.getElementById("threadInner");
+const thread = document.getElementById("thread");
+const empty = document.getElementById("empty");
 const input = document.getElementById("input");
 const sendBtn = document.getElementById("send");
 const stopBtn = document.getElementById("stop");
-const newBtn = document.getElementById("newChat");
 const modelSel = document.getElementById("model");
 const dot = document.getElementById("dot");
+const chatsEl = document.getElementById("chats");
+const threadTitle = document.getElementById("threadTitle");
+const threadDir = document.getElementById("threadDir");
+const projectName = document.getElementById("projectName");
+const projectBtn = document.getElementById("projectBtn");
+const projectMenu = document.getElementById("projectMenu");
+const projectForm = document.getElementById("projectForm");
+const newChatBtn = document.getElementById("newChatBtn");
 
+let store = null; // { activeProjectId, projects: [{ id, name, dir, activeChatId, chats }] }
 let busy = false;
-let agentEl = null; // current streaming assistant bubble
-let firstAgentChunk = true;
+let streaming = null; // chatId currently receiving streamed output
+let hist = {}; // chatId -> [{ role, text }], persisted in localStorage
 
+/* ---------- history persistence ---------- */
+
+function histKey(id) {
+  return "vbhist:" + id;
+}
+function loadHist(id) {
+  if (!hist[id]) {
+    try { hist[id] = JSON.parse(localStorage.getItem(histKey(id)) || "[]"); } catch (e) { hist[id] = []; }
+  }
+  return hist[id];
+}
+function saveHist(id) {
+  try {
+    const h = loadHist(id);
+    localStorage.setItem(histKey(id), JSON.stringify(h.slice(-600)));
+  } catch (e) {}
+}
+function dropHist(id) {
+  delete hist[id];
+  try { localStorage.removeItem(histKey(id)); } catch (e) {}
+}
+
+/* ---------- helpers ---------- */
+
+function project() {
+  return store ? store.projects.find((p) => p.id === store.activeProjectId) : null;
+}
+function activeChat() {
+  const p = project();
+  return p ? p.chats.find((c) => c.id === p.activeChatId) : null;
+}
+function scrollBottom() {
+  thread.scrollTop = thread.scrollHeight;
+}
 function setBusy(b) {
   busy = b;
-  sendBtn.disabled = b;
+  sendBtn.disabled = b || !input.value.trim();
   stopBtn.hidden = !b;
-  dot.className = "dot" + (b ? " busy" : " ok");
+  dot.className = "dot" + (b ? " busy" : "");
 }
 
-function scroll() {
-  log.scrollTop = log.scrollHeight;
+/* ---------- rendering ---------- */
+
+function renderMessages() {
+  const chat = activeChat();
+  log.innerHTML = "";
+  const items = chat ? loadHist(chat.id) : [];
+  empty.style.display = items.length ? "none" : "flex";
+  thread.style.display = items.length ? "block" : "none";
+  for (const m of items) appendDom(m.role, m.text);
+  threadTitle.textContent = chat ? chat.title : "";
+  threadDir.textContent = project() ? project().dir : "";
+  scrollBottom();
 }
 
-function addUser(text) {
+function appendDom(role, text) {
   const el = document.createElement("div");
-  el.className = "msg user";
+  el.className = "msg " + role;
   el.textContent = text;
   log.appendChild(el);
-  scroll();
+  empty.style.display = "none";
+  thread.style.display = "block";
+  return el;
 }
 
-function newAgentBubble() {
-  agentEl = document.createElement("div");
-  agentEl.className = "msg agent";
-  log.appendChild(agentEl);
-  firstAgentChunk = true;
-  scroll();
+function appendToChat(chatId, role, text) {
+  const h = loadHist(chatId);
+  h.push({ role, text });
+  saveHist(chatId);
+  if (activeChat() && activeChat().id === chatId) {
+    const el = appendDom(role, text);
+    scrollBottom();
+    return el;
+  }
+  return null;
 }
 
-function agentAppend(text) {
-  if (!agentEl) newAgentBubble();
-  agentEl.textContent += text;
-  scroll();
+function renderSidebar() {
+  chatsEl.innerHTML = "";
+  const p = project();
+  projectName.textContent = p ? p.name : "no project";
+  if (!p) return;
+  for (const c of p.chats) {
+    const b = document.createElement("button");
+    b.className = "chat-row" + (c.id === p.activeChatId ? " selected" : "");
+    const t = document.createElement("span");
+    t.className = "ctitle";
+    t.textContent = c.title || "New chat";
+    b.appendChild(t);
+    const del = document.createElement("span");
+    del.className = "del";
+    del.textContent = "✕";
+    del.title = "delete chat";
+    del.onclick = async (e) => {
+      e.stopPropagation();
+      if (busy && streaming === c.id) return;
+      const r = await window.bridgeApi.deleteChat(p.id, c.id);
+      if (!r.ok) alert(r.error);
+      if (streaming === c.id) streaming = null;
+    };
+    b.appendChild(del);
+    b.onclick = async () => {
+      if (c.id === p.activeChatId) return;
+      await window.bridgeApi.selectChat(p.id, c.id);
+      renderMessages();
+    };
+    chatsEl.appendChild(b);
+  }
 }
 
-function addLine(cls, text) {
-  agentEl = null;
-  const el = document.createElement("div");
-  el.className = cls;
-  el.textContent = text.trim();
-  log.appendChild(el);
-  scroll();
+function renderProjectMenu() {
+  projectMenu.innerHTML = "";
+  for (const p of store.projects) {
+    const row = document.createElement("button");
+    row.className = "pm-row" + (p.id === store.activeProjectId ? " active" : "");
+    const col = document.createElement("span");
+    col.style.cssText = "flex:1;min-width:0;display:flex;flex-direction:column;";
+    const nm = document.createElement("span");
+    nm.textContent = p.name;
+    const dr = document.createElement("span");
+    dr.className = "pdir";
+    dr.textContent = p.dir;
+    col.appendChild(nm);
+    col.appendChild(dr);
+    row.appendChild(col);
+    const del = document.createElement("span");
+    del.className = "del";
+    del.textContent = "✕";
+    del.title = "delete project";
+    del.onclick = async (e) => {
+      e.stopPropagation();
+      if (busy && project() && project().id === p.id) return;
+      const r = await window.bridgeApi.deleteProject(p.id);
+      if (!r.ok) alert(r.error);
+    };
+    row.appendChild(del);
+    row.onclick = async () => {
+      closeMenus();
+      await window.bridgeApi.selectChat(p.id, null);
+    };
+    projectMenu.appendChild(row);
+  }
+  const sep = document.createElement("div");
+  sep.className = "pm-sep";
+  projectMenu.appendChild(sep);
+  const add = document.createElement("button");
+  add.className = "pm-row pm-new";
+  add.textContent = "＋ New project";
+  add.onclick = (e) => {
+    e.stopPropagation();
+    projectMenu.classList.remove("open");
+    projectForm.classList.add("open");
+    document.getElementById("pfName").focus();
+  };
+  projectMenu.appendChild(add);
 }
 
-/* opencode streams the agent's reply on stdout; tool activity arrives on
- * stderr. Route each chunk to the right element. */
-function handleChunk(p) {
-  if (p.kind === "tool") addLine("tool", "⚙ " + p.text);
-  else if (p.kind === "err") addLine("err", p.text || JSON.stringify(p));
-  else {
-    for (const line of (p.text || "").split("\n")) {
-      if (!line.trim()) continue;
-      if (firstAgentChunk) { agentAppend(""); firstAgentChunk = false; }
-      agentAppend(line + "\n");
+function closeMenus() {
+  projectMenu.classList.remove("open");
+  projectForm.classList.remove("open");
+}
+
+/* ---------- streaming ---------- */
+
+function streamingTarget(p) {
+  // chunks arriving for a chat other than the visible one still get stored
+  const chatId = (p && p.chatId) || streaming;
+  if (!chatId) return null;
+  // streamed text chunks are the agent speaking; tool/err keep their role
+  const role = p.kind === "text" ? "agent" : p.kind;
+  if (role === "agent") {
+    // coalesce consecutive agent chunks into one continuous reply
+    const h = loadHist(chatId);
+    const last = h[h.length - 1];
+    if (last && last.role === "agent") {
+      last.text += p.text;
+      saveHist(chatId);
+      if (activeChat() && activeChat().id === chatId) {
+        const els = log.querySelectorAll(".msg.agent");
+        const el = els[els.length - 1];
+        if (el) el.textContent = last.text;
+        scrollBottom();
+      }
+      return null;
     }
   }
-  scroll();
+  return appendToChat(chatId, role, p.text);
 }
+
+window.bridgeApi.onChatChunk((p) => {
+  const el = streamingTarget(p);
+  if (el) scrollBottom();
+});
+window.bridgeApi.onChatErr((p) => {
+  const el = streamingTarget({ kind: "err", text: p.text || JSON.stringify(p) });
+  if (el) scrollBottom();
+});
+window.bridgeApi.onChatDone((p) => {
+  const chatId = p.chatId || streaming;
+  streaming = null;
+  setBusy(false);
+  if (chatId && (!activeChat() || activeChat().id !== chatId)) renderSidebar();
+  if (!p.code && chatId && activeChat() && activeChat().id === chatId) {
+    const h = loadHist(chatId);
+    const last = h[h.length - 1];
+    if (!last || (last.role !== "agent" && last.role !== "tool") || !last.text.trim()) {
+      appendToChat(chatId, "tool", "(the agent returned an empty reply)");
+      scrollBottom();
+    }
+  }
+  if (p.code) {
+    appendToChat(chatId, "err", `opencode exited with code ${p.code} — see the app dashboard log`);
+    scrollBottom();
+  }
+  input.focus();
+});
+window.bridgeApi.onChatStarted((p) => {
+  streaming = p.chatId || streaming;
+  setBusy(true);
+});
+window.bridgeApi.onChatStore((s) => {
+  store = s;
+  renderSidebar();
+  renderMessages();
+});
+
+/* ---------- send ---------- */
 
 async function send() {
   const text = input.value.trim();
   if (!text || busy) return;
+  const chat = activeChat();
+  if (!chat) return;
   input.value = "";
-  addUser(text);
-  setBusy(true);
-  firstAgentChunk = true;
-  agentEl = null;
+  autosize();
+  sendBtn.disabled = true;
+  const el = appendToChat(chat.id, "user", text);
+  if (el) scrollBottom();
   const r = await window.bridgeApi.chatSend(text, modelSel.value);
   if (!r.ok) {
-    addLine("err", r.error);
+    streaming = null;
     setBusy(false);
+    const chat2 = activeChat();
+    const id = chat2 ? chat2.id : chat.id;
+    const errEl = appendToChat(id, "err", r.error);
+    if (errEl) scrollBottom();
+    return;
   }
+  streaming = chat.id; // started event will confirm/overwrite
+  setBusy(true);
 }
 
-window.bridgeApi.onChatChunk(handleChunk);
-window.bridgeApi.onChatErr((p) => addLine("err", p.text));
-window.bridgeApi.onChatDone((p) => {
-  if (!p.code) {
-    if (agentEl && !agentEl.textContent.trim()) addLine("tool", "(the agent returned an empty reply)");
-  } else {
-    addLine("err", `opencode exited with code ${p.code} — see the app dashboard log`);
-  }
-  agentEl = null;
-  setBusy(false);
-  input.focus();
-});
+function autosize() {
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 160) + "px";
+}
+
+/* ---------- wiring ---------- */
 
 sendBtn.onclick = send;
 stopBtn.onclick = () => window.bridgeApi.chatStop();
-newBtn.onclick = async () => {
-  const r = await window.bridgeApi.chatNew();
-  if (r.ok) {
-    log.innerHTML = "";
-    addLine("tool", "— new conversation —");
-  }
+newChatBtn.onclick = async () => {
+  if (busy) return;
+  const p = project();
+  if (!p) return;
+  const r = await window.bridgeApi.createChat(p.id);
+  if (!r.ok) alert(r.error);
+};
+projectBtn.onclick = (e) => {
+  e.stopPropagation();
+  projectForm.classList.remove("open");
+  projectMenu.classList.toggle("open");
+  renderProjectMenu();
+};
+document.addEventListener("click", (e) => {
+  if (!projectMenu.contains(e.target) && !projectForm.contains(e.target) && e.target !== projectBtn) closeMenus();
+});
+document.getElementById("pfCancel").onclick = closeMenus;
+document.getElementById("pfCreate").onclick = async () => {
+  const name = document.getElementById("pfName").value.trim();
+  const dir = document.getElementById("pfDir").value.trim();
+  const r = await window.bridgeApi.createProject(name, dir);
+  if (!r.ok) { alert(r.error); return; }
+  document.getElementById("pfName").value = "";
+  document.getElementById("pfDir").value = "";
+  closeMenus();
 };
 input.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     send();
   }
+});
+input.addEventListener("input", () => {
+  autosize();
+  sendBtn.disabled = busy || !input.value.trim();
 });
 
 (async () => {
@@ -120,7 +328,9 @@ input.addEventListener("keydown", (e) => {
     o.textContent = id;
     modelSel.appendChild(o);
   }
-  addLine("tool", "— chat ready: the agent runs with tools (files, commands, edits) and talks to Venice through this bridge —");
+  store = await window.bridgeApi.chatProjects();
+  renderSidebar();
+  renderMessages();
   setBusy(false);
   input.focus();
 })();
