@@ -411,7 +411,9 @@ async function chatSend(text, model, opts) {
   // thinking mode rides the opencode variant (#low/#medium/#high →
   // reasoning_effort on the wire, which the bridge maps to venice modes)
   const spec = opts.thinking && opts.thinking !== "off" ? `venice-chat/${modelId}#${opts.thinking}` : `venice-chat/${modelId}`;
-  const args = ["run", "-m", spec];
+  // --standalone: private server per run — the config written just above is
+  // always what runs (the shared background service caches it per directory)
+  const args = ["--standalone", "run", "-m", spec];
   for (const f of files) args.push("-f", f);
   if (opts.mode === "full") args.push("--auto");
   else if (opts.mode === "plan") args.push("--agent", "plan");

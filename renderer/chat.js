@@ -21,6 +21,8 @@ const modeSel = document.getElementById("mode");
 const attachBtn = document.getElementById("attach");
 const fileChips = document.getElementById("fileChips");
 const collapseBtn = document.getElementById("collapseBtn");
+const activityRow = document.getElementById("activityRow");
+const activityText = document.getElementById("activityText");
 
 let store = null; // { activeProjectId, projects: [{ id, name, dir, activeChatId, chats }] }
 let busy = false;
@@ -100,13 +102,33 @@ function renderMessages() {
   const items = chat ? loadHist(chat.id) : [];
   empty.style.display = items.length ? "none" : "flex";
   thread.style.display = items.length ? "block" : "none";
-  for (const m of items) appendDom(m.role, m.text);
+  for (const m of items) appendDom(m.role, m.text, m);
   threadTitle.textContent = chat ? chat.title : "";
   threadDir.textContent = project() ? project().dir : "";
+  updateActivityRow();
   scrollBottom();
 }
 
-function appendDom(role, text) {
+function appendDom(role, text, entry) {
+  if (role === "tool") {
+    // concealed tool activity: a small pill, expanding to the steps if recorded
+    const el = document.createElement("div");
+    el.className = "tool-pill";
+    el.textContent = text;
+    log.appendChild(el);
+    if (entry && entry.detail && entry.detail.length) {
+      const detail = document.createElement("div");
+      detail.className = "tool-detail";
+      detail.hidden = true;
+      detail.textContent = entry.detail.join("\n");
+      el.title = "show steps";
+      el.onclick = () => { detail.hidden = !detail.hidden; };
+      log.appendChild(detail);
+    }
+    empty.style.display = "none";
+    thread.style.display = "block";
+    return el;
+  }
   const el = document.createElement("div");
   el.className = "msg " + role;
   if (role === "agent") el.innerHTML = mdToHtml(text);
@@ -117,12 +139,12 @@ function appendDom(role, text) {
   return el;
 }
 
-function appendToChat(chatId, role, text) {
+function appendToChat(chatId, role, text, extra) {
   const h = loadHist(chatId);
-  h.push({ role, text });
+  h.push(Object.assign({ role, text }, extra || {}));
   saveHist(chatId);
   if (activeChat() && activeChat().id === chatId) {
-    const el = appendDom(role, text);
+    const el = appendDom(role, text, extra);
     scrollBottom();
     return el;
   }
@@ -216,12 +238,39 @@ function closeMenus() {
 
 /* ---------- streaming ---------- */
 
+// tool activity is concealed: aggregated per streaming chat, shown only as a
+// one-line synopsis while running, collapsed into a pill in history afterwards
+let activity = {}; // chatId -> { lines: [], latest }
+
+function synopsis(line) {
+  return String(line).replace(/^→\s*/, "").replace(/\s+$/, "").slice(0, 90);
+}
+
+function updateActivityRow() {
+  const c = activeChat();
+  const a = streaming && c && c.id === streaming ? activity[streaming] : null;
+  if (!a || !a.lines.length) {
+    activityRow.hidden = true;
+    return;
+  }
+  activityText.textContent = synopsis(a.latest) + (a.lines.length > 1 ? `  ·  ${a.lines.length} steps` : "");
+  activityRow.hidden = false;
+}
+
 function streamingTarget(p) {
   // chunks arriving for a chat other than the visible one still get stored
   const chatId = (p && p.chatId) || streaming;
   if (!chatId) return null;
   // streamed text chunks are the agent speaking; tool/err keep their role
   const role = p.kind === "text" ? "agent" : p.kind;
+  if (role === "tool") {
+    const a = activity[chatId] || (activity[chatId] = { lines: [], latest: "" });
+    a.lines.push(String(p.text));
+    a.latest = String(p.text);
+    updateActivityRow();
+    if (activeChat() && activeChat().id === chatId) scrollBottom();
+    return null;
+  }
   if (role === "agent") {
     // coalesce consecutive agent chunks into one continuous reply
     const h = loadHist(chatId);
@@ -253,6 +302,14 @@ window.bridgeApi.onChatDone((p) => {
   const chatId = p.chatId || streaming;
   streaming = null;
   setBusy(false);
+  // collapse this run's tool activity into one pill in the history
+  const a = activity[chatId];
+  if (a && a.lines.length) {
+    activity[chatId] = null;
+    const summary = "⚙ " + a.lines.length + (a.lines.length === 1 ? " step" : " steps") + " · " + synopsis(a.latest);
+    appendToChat(chatId, "tool", summary, { detail: a.lines });
+  }
+  updateActivityRow();
   if (chatId && (!activeChat() || activeChat().id !== chatId)) renderSidebar();
   if (!p.code && chatId && activeChat() && activeChat().id === chatId) {
     const h = loadHist(chatId);
@@ -270,6 +327,8 @@ window.bridgeApi.onChatDone((p) => {
 });
 window.bridgeApi.onChatStarted((p) => {
   streaming = p.chatId || streaming;
+  activity[streaming] = { lines: [], latest: "" };
+  updateActivityRow();
   setBusy(true);
 });
 window.bridgeApi.onChatStore((s) => {

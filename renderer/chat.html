@@ -148,6 +148,31 @@
     padding: 2px 0 2px 12px; border-left: 2px solid var(--border);
   }
   .msg.err { align-self: stretch; color: var(--error); font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  /* concealed tool activity: live synopsis row + collapsible history pill */
+  #activityRow {
+    max-width: 46rem; margin: 0 auto; padding: 2px 20px 10px;
+    display: flex; align-items: center; gap: 9px;
+    color: var(--muted-fg); font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  #activityRow[hidden] { display: none; }
+  .adot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: pulse 1.1s infinite; flex: none; }
+  #activityText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tool-pill {
+    align-self: flex-start; display: inline-flex; align-items: center; gap: 6px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 3px 11px; color: var(--muted-fg);
+    font: 11.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+    cursor: pointer; width: fit-content; max-width: 90%;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .tool-pill:hover { border-color: var(--muted-fg); color: var(--text); }
+  .tool-detail {
+    align-self: flex-start; margin: 2px 0 0 6px; color: var(--muted-fg);
+    font: 11.5px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 2px 0 2px 12px; border-left: 2px solid var(--border);
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .tool-detail[hidden] { display: none; }
   .cursor { display: inline-block; width: 8px; height: 14px; background: var(--accent); vertical-align: text-bottom; animation: pulse 1s infinite; }
 
   /* empty state */
@@ -245,7 +270,9 @@
       <span style="flex:1"></span>
       <span class="t-dir" id="threadDir"></span>
     </div>
-    <div id="thread"><div id="threadInner"></div></div>
+    <div id="thread"><div id="threadInner"></div>
+    <div id="activityRow" hidden><span class="adot"></span><span id="activityText"></span></div>
+  </div>
     <div id="empty">
       <h1>What can I help you with?</h1>
       <p>The agent runs in the project's directory with tools — files, commands, edits — and talks to Venice through this bridge.</p>
