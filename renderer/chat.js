@@ -16,6 +16,11 @@ const projectBtn = document.getElementById("projectBtn");
 const projectMenu = document.getElementById("projectMenu");
 const projectForm = document.getElementById("projectForm");
 const newChatBtn = document.getElementById("newChatBtn");
+const thinkingSel = document.getElementById("thinking");
+const modeSel = document.getElementById("mode");
+const attachBtn = document.getElementById("attach");
+const fileChips = document.getElementById("fileChips");
+const collapseBtn = document.getElementById("collapseBtn");
 
 let store = null; // { activeProjectId, projects: [{ id, name, dir, activeChatId, chats }] }
 let busy = false;
@@ -42,6 +47,30 @@ function saveHist(id) {
 function dropHist(id) {
   delete hist[id];
   try { localStorage.removeItem(histKey(id)); } catch (e) {}
+}
+
+/* ---------- markdown for agent replies ---------- */
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function mdInline(s) {
+  s = esc(s);
+  s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  s = s.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  return s;
+}
+function mdToHtml(src) {
+  // split on fenced code blocks: [text, lang, code, text, ...]
+  const parts = String(src).split(/```(?:\w*\n)?([\s\S]*?)```/g);
+  let out = "";
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 0) out += mdInline(parts[i]);
+    else out += `<pre>${parts[i].replace(/\n$/, "")}</pre>`;
+  }
+  return out;
 }
 
 /* ---------- helpers ---------- */
@@ -80,7 +109,8 @@ function renderMessages() {
 function appendDom(role, text) {
   const el = document.createElement("div");
   el.className = "msg " + role;
-  el.textContent = text;
+  if (role === "agent") el.innerHTML = mdToHtml(text);
+  else el.textContent = text;
   log.appendChild(el);
   empty.style.display = "none";
   thread.style.display = "block";
@@ -202,7 +232,7 @@ function streamingTarget(p) {
       if (activeChat() && activeChat().id === chatId) {
         const els = log.querySelectorAll(".msg.agent");
         const el = els[els.length - 1];
-        if (el) el.textContent = last.text;
+        if (el) el.innerHTML = mdToHtml(last.text);
         scrollBottom();
       }
       return null;
@@ -248,6 +278,53 @@ window.bridgeApi.onChatStore((s) => {
   renderMessages();
 });
 
+/* ---------- attachments ---------- */
+
+let pendingFiles = [];
+
+function renderChips() {
+  fileChips.innerHTML = "";
+  for (const f of pendingFiles) {
+    const chip = document.createElement("span");
+    chip.className = "fchip";
+    const name = document.createElement("span");
+    name.textContent = f.split("/").pop();
+    name.title = f;
+    const rm = document.createElement("span");
+    rm.className = "rm";
+    rm.textContent = "✕";
+    rm.onclick = () => {
+      pendingFiles = pendingFiles.filter((x) => x !== f);
+      renderChips();
+    };
+    chip.appendChild(name);
+    chip.appendChild(rm);
+    fileChips.appendChild(chip);
+  }
+}
+
+attachBtn.onclick = async () => {
+  const r = await window.bridgeApi.pickFiles();
+  if (!r.ok) return;
+  for (const f of r.files) if (!pendingFiles.includes(f)) pendingFiles.push(f);
+  renderChips();
+};
+
+/* ---------- preference persistence ---------- */
+
+thinkingSel.value = localStorage.getItem("vbthinking") || "off";
+modeSel.value = localStorage.getItem("vbmode") || "ask";
+thinkingSel.onchange = () => localStorage.setItem("vbthinking", thinkingSel.value);
+modeSel.onchange = () => localStorage.setItem("vbmode", modeSel.value);
+
+/* ---------- sidebar collapse ---------- */
+
+if (localStorage.getItem("vbcollapsed") === "1") document.body.classList.add("collapsed");
+collapseBtn.onclick = () => {
+  const on = document.body.classList.toggle("collapsed");
+  localStorage.setItem("vbcollapsed", on ? "1" : "0");
+};
+
 /* ---------- send ---------- */
 
 async function send() {
@@ -260,7 +337,12 @@ async function send() {
   sendBtn.disabled = true;
   const el = appendToChat(chat.id, "user", text);
   if (el) scrollBottom();
-  const r = await window.bridgeApi.chatSend(text, modelSel.value);
+  const files = pendingFiles.slice();
+  const r = await window.bridgeApi.chatSend(text, modelSel.value, {
+    thinking: thinkingSel.value,
+    mode: modeSel.value,
+    files,
+  });
   if (!r.ok) {
     streaming = null;
     setBusy(false);
@@ -270,6 +352,8 @@ async function send() {
     if (errEl) scrollBottom();
     return;
   }
+  pendingFiles = [];
+  renderChips();
   streaming = chat.id; // started event will confirm/overwrite
   setBusy(true);
 }

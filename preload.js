@@ -10,7 +10,8 @@ contextBridge.exposeInMainWorld("bridgeApi", {
   onState: (cb) => ipcRenderer.on("bridge:state", (_e, s) => cb(s)),
   onLog: (cb) => ipcRenderer.on("bridge:log", (_e, line) => cb(line)),
   // built-in chat (opencode agent, auto-connected to this bridge)
-  chatSend: (text, model) => ipcRenderer.invoke("chat:send", text, model),
+  chatSend: (text, model, opts) => ipcRenderer.invoke("chat:send", text, model, opts),
+  pickFiles: () => ipcRenderer.invoke("chat:pickFiles"),
   chatStop: () => ipcRenderer.invoke("chat:stop"),
   chatState: () => ipcRenderer.invoke("chat:state"),
   chatModels: () => ipcRenderer.invoke("chat:models"),

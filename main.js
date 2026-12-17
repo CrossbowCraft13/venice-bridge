@@ -6,7 +6,7 @@
  * background so the Clerk session keeps refreshing, and every API request is
  * forwarded through that page — real browser TLS, real cookies.
  */
-const { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage } = require("electron");
+const { app, BrowserWindow, Tray, Menu, ipcMain, shell, dialog, nativeImage } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const { ApiServer } = require("./server");
@@ -379,15 +379,20 @@ function stopChatChild() {
   chat.busy = false;
 }
 
-async function chatSend(text, model) {
+async function chatSend(text, model, opts) {
   if (chat.busy) return { ok: false, error: "already running — stop it or wait" };
   const prompt = String(text || "").trim();
   if (!prompt) return { ok: false, error: "empty message" };
+  opts = opts || {};
   // No default model: the model picked in the chat window is the one that
   // runs, or the send fails loudly instead of silently switching models.
   const modelId = resolveModelId(model, state.liveModels.map((m) => m.id));
   if (!modelId) {
     return { ok: false, error: model ? `unknown model: ${model}` : "pick a model in the dropdown first" };
+  }
+  const files = Array.isArray(opts.files) ? opts.files.map((f) => String(f).trim()).filter(Boolean) : [];
+  for (const f of files) {
+    if (!fs.existsSync(f)) return { ok: false, error: `attached file not found: ${f}` };
   }
   const store = loadChatStore();
   const { project, target } = activeChatOf(store);
@@ -402,7 +407,14 @@ async function chatSend(text, model) {
   saveChatStore();
 
   writeChatConfig(modelId);
-  const args = ["run", "-m", `venice-local/${modelId}`];
+  writeProjectConfig(project.dir);
+  // thinking mode rides the opencode variant (#low/#medium/#high →
+  // reasoning_effort on the wire, which the bridge maps to venice modes)
+  const spec = opts.thinking && opts.thinking !== "off" ? `venice-chat/${modelId}#${opts.thinking}` : `venice-chat/${modelId}`;
+  const args = ["run", "-m", spec];
+  for (const f of files) args.push("-f", f);
+  if (opts.mode === "full") args.push("--auto");
+  else if (opts.mode === "plan") args.push("--agent", "plan");
   if (targetChat.sessionId) args.push("-s", targetChat.sessionId);
   args.push(prompt);
 
@@ -483,6 +495,47 @@ function writeChatConfig(modelId) {
   };
   if (modelId) cfg.small_model = `venice-local/${modelId}`;
   fs.writeFileSync(path.join(app.getPath("userData"), "opencode-chat.json"), JSON.stringify(cfg, null, 2));
+}
+
+/* opencode run reads the project-level opencode.json (the OPENCODE_CONFIG env
+ * var is only honored by some paths in this build). Idempotently ensure the
+ * project has a venice-chat provider — our own handle on the bridge, separate
+ * from the plugin-managed venice-local so the 60s plugin re-discovery can't
+ * wipe the variants — with reasoning variants for every model this bridge
+ * knows. Existing project settings are preserved. */
+function writeProjectConfig(dir) {
+  const file = path.join(dir, "opencode.json");
+  let cfg = {};
+  try {
+    cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (e) {}
+  cfg.$schema = cfg.$schema || "https://opencode.ai/config.json";
+  cfg.providers = cfg.providers || {};
+  const vc = cfg.providers["venice-chat"] || {};
+  vc.name = vc.name || "Venice Bridge Chat";
+  vc.package = vc.package || "@opencode/ai/providers/openai-compatible";
+  vc.settings = vc.settings || { baseURL: `http://127.0.0.1:${PORT}/v1`, apiKey: "none" };
+  const variants = [
+    { id: "low", settings: { reasoningEffort: "low" } },
+    { id: "medium", settings: { reasoningEffort: "medium" } },
+    { id: "high", settings: { reasoningEffort: "high" } },
+  ];
+  const ids = new Set([...state.liveModels.map((m) => m.id), ...Object.keys(MODELS)]);
+  vc.models = vc.models || {};
+  for (const id of ids) {
+    if (!vc.models[id]) {
+      const image = /^(sd|sdxl|flux|krea|chroma|wai-illu|lustify|z-image|firered|qwen-edit|stable-diffusion|infedit)/i.test(id) || /image|diffusion|illu|edit/i.test(id);
+      vc.models[id] = {
+        capabilities: { tools: !image, input: image ? ["text", "image"] : ["text"], output: ["text"] },
+        limit: { context: 128000, output: 32000 },
+        variants,
+      };
+    }
+  }
+  cfg.providers["venice-chat"] = vc;
+  try {
+    fs.writeFileSync(file, JSON.stringify(cfg, null, 2));
+  } catch (e) {}
 }
 
 function openChat() {
@@ -609,7 +662,15 @@ ipcMain.handle("bridge:copyCurl", () => {
 
 /* built-in chat */
 ipcMain.handle("bridge:openChat", () => openChat());
-ipcMain.handle("chat:send", (_e, text, model) => chatSend(text, model));
+ipcMain.handle("chat:send", (_e, text, model, opts) => chatSend(text, model, opts));
+ipcMain.handle("chat:pickFiles", async () => {
+  if (!chatWin || chatWin.isDestroyed()) return { ok: false, error: "chat window is gone" };
+  const r = await dialog.showOpenDialog(chatWin, {
+    title: "Attach files",
+    properties: ["openFile", "multiSelections"],
+  });
+  return { ok: true, files: r.canceled ? [] : r.filePaths };
+});
 ipcMain.handle("chat:stop", () => {
   stopChatChild();
   return true;
