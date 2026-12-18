@@ -411,7 +411,9 @@ attachBtn.onclick = async () => {
 
 /* ---------- preference persistence ---------- */
 
-thinkingSel.value = localStorage.getItem("vbthinking") || "off";
+// opencode native variant tiers; migrate the old off/low/medium/high values
+const savedThink = localStorage.getItem("vbthinking") || "default";
+thinkingSel.value = [...thinkingSel.options].some((o) => o.value === savedThink) ? savedThink : "default";
 modeSel.value = localStorage.getItem("vbmode") || "ask";
 thinkingSel.onchange = () => localStorage.setItem("vbthinking", thinkingSel.value);
 modeSel.onchange = () => localStorage.setItem("vbmode", modeSel.value);

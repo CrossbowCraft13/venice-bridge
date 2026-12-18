@@ -408,9 +408,10 @@ async function chatSend(text, model, opts) {
 
   writeChatConfig(modelId);
   writeProjectConfig(project.dir);
-  // thinking mode rides the opencode variant (#low/#medium/#high →
-  // reasoning_effort on the wire, which the bridge maps to venice modes)
-  const spec = opts.thinking && opts.thinking !== "off" ? `venice-chat/${modelId}#${opts.thinking}` : `venice-chat/${modelId}`;
+  // effort mode rides the opencode variant (#none/#low/#medium/#high/#xhigh/#max →
+  // reasoning_effort on the wire, which the bridge maps to venice modes);
+  // "default" (and legacy "off") sends no variant, like opencode's default tier
+  const spec = opts.thinking && opts.thinking !== "default" && opts.thinking !== "off" ? `venice-chat/${modelId}#${opts.thinking}` : `venice-chat/${modelId}`;
   // --standalone: private server per run — the config written just above is
   // always what runs (the shared background service caches it per directory)
   const args = ["--standalone", "run", "-m", spec];
@@ -518,9 +519,12 @@ function writeProjectConfig(dir) {
   vc.package = vc.package || "@opencode/ai/providers/openai-compatible";
   vc.settings = vc.settings || { baseURL: `http://127.0.0.1:${PORT}/v1`, apiKey: "none" };
   const variants = [
+    { id: "none", settings: { reasoningEffort: "none" } },
     { id: "low", settings: { reasoningEffort: "low" } },
     { id: "medium", settings: { reasoningEffort: "medium" } },
     { id: "high", settings: { reasoningEffort: "high" } },
+    { id: "xhigh", settings: { reasoningEffort: "xhigh" } },
+    { id: "max", settings: { reasoningEffort: "max" } },
   ];
   const ids = new Set([...state.liveModels.map((m) => m.id), ...Object.keys(MODELS)]);
   vc.models = vc.models || {};
@@ -532,6 +536,9 @@ function writeProjectConfig(dir) {
         limit: { context: 128000, output: 32000 },
         variants,
       };
+    } else {
+      // app-owned block: keep the variant tiers in sync with the selector
+      vc.models[id].variants = variants;
     }
   }
   cfg.providers["venice-chat"] = vc;

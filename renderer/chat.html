@@ -289,11 +289,14 @@
         <textarea id="input" rows="1" placeholder="Ask anything… (Enter to send, Shift+Enter for newline)"></textarea>
         <div id="composerBar">
           <select id="model" class="chip" title="model"></select>
-          <select id="thinking" class="chip" title="thinking effort">
-            <option value="off">Thinking: off</option>
-            <option value="low">Thinking: low</option>
-            <option value="medium">Thinking: medium</option>
-            <option value="high">Thinking: high</option>
+          <select id="thinking" class="chip" title="reasoning effort (opencode variant)">
+            <option value="default">Effort: default</option>
+            <option value="none">Effort: none</option>
+            <option value="low">Effort: low</option>
+            <option value="medium">Effort: medium</option>
+            <option value="high">Effort: high</option>
+            <option value="xhigh">Effort: xhigh</option>
+            <option value="max">Effort: max</option>
           </select>
           <select id="mode" class="chip" title="permission mode">
             <option value="ask">Ask</option>

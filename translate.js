@@ -79,7 +79,7 @@ function reasoningMode(req) {
   const effort = (req.reasoning_effort || "").toLowerCase();
   if (["none", "minimal", "disabled", "off", "low"].includes(effort)) return "disabled";
   if (["medium", "auto", "adaptive"].includes(effort)) return "adaptive";
-  if (["high", "max", "enabled"].includes(effort)) return "enabled";
+  if (["high", "xhigh", "max", "enabled"].includes(effort)) return "enabled";
   return "disabled";
 }
 
