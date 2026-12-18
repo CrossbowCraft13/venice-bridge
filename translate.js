@@ -28,7 +28,8 @@ Return ONLY one valid JSON object, without markdown fences and without any text 
 To request a tool, put its name and arguments in tool_calls and STOP; the agent executes it and sends a tool result in the next user message. Never invent tool results. If a task needs the filesystem, call a tool instead of guessing. Never send an empty "content" unless you are calling a tool.
 "arguments" is always a JSON object: write file content into it as a properly escaped string (escape line breaks as \\n, escape quotes as \\"). Close every object: each tool call is {"name":...,"arguments":{...}}.
 Do not ask the user for permission to do what they already asked for, and do not end a turn by describing what you are about to do: do it now with tool_calls and "status":"continue".
-For a script longer than one line, write it to a file first and run the file; do not pass multi-line code to a shell command.`;
+For a script longer than one line, write it to a file first and run the file; do not pass multi-line code to a shell command.
+Final-answer style: keep "content" as tight as the task allows. Lead with the result or answer, then only the details the user asked for. No preamble, no restating the task, no narration of the steps you took, no offers of future help. Code and concrete values over prose.`;
 
 const RETRY_REMINDER =
   'your whole reply must be exactly one JSON object with "content", "status" and "tool_calls", nothing outside it. If the task needs the filesystem, a command or the web, put the tool call in tool_calls now instead of guessing.';
@@ -47,7 +48,7 @@ const RESULT_REMINDER =
 const REMINDER_FIRST_TURN =
   'Reply with exactly one JSON object and nothing else, with "status". If the task needs files, a command or a search, call those tools in tool_calls now with "status":"continue" - do not answer yet.';
 const REMINDER_AFTER_TOOL =
-  'Reply with exactly one JSON object and nothing else. If more work is needed, call the next tool now with "status":"continue". Only when the whole request is finished answer with "status":"done" and "tool_calls":[]; use "status":"ask" only for a question the user must answer.';
+  'Reply with exactly one JSON object and nothing else. If more work is needed, call the next tool now with "status":"continue". Only when the whole request is finished answer with "status":"done" and "tool_calls":[]; use "status":"ask" only for a question the user must answer. When done: content is the result first, short and direct - no narration of what you did.';
 const EMPTY_MARKER = "(empty reply)";
 
 const invalidCallReminder = (problems, available) =>
