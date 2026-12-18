@@ -289,6 +289,29 @@ function chat(body) {
   assert.equal(part.choices[0].message.tool_calls[0].function.name, "read_file");
   console.log("✓ invalid tool call dropped, valid kept");
 
+  // 9b. tool call with EMPTY required args: retried with a pointed reminder,
+  // the corrected reply is forwarded instead of the broken one
+  stubUpstream([
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "message" } },
+        { type: "response.output_text.delta", output_index: 0, delta: '{"content":"checking","status":"continue","tool_calls":[{"id":"c1","name":"read_file","arguments":{}}]}' },
+      ],
+    },
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "message" } },
+        { type: "response.output_text.delta", output_index: 0, delta: '{"content":"","status":"continue","tool_calls":[{"id":"c2","name":"read_file","arguments":{"path":"/x"}}]}' },
+      ],
+    },
+  ]);
+  r = await chat({ model: "m", stream: true, messages: [{ role: "user", content: "read /x" }], tools: TOOLS });
+  assert(!(r instanceof Error), "empty-args retry threw: " + r);
+  const toolChunk = r.body().split("\n").filter((l) => l.includes('"tool_calls":[') && l.includes('"function"')).pop();
+  const fixed = JSON.parse(toolChunk.replace(/^data: /, ""));
+  assert.equal(JSON.parse(fixed.choices[0].delta.tool_calls[0].function.arguments).path, "/x", "empty-args call was forwarded unchanged");
+  console.log("✓ empty-args tool call retried to valid arguments");
+
   // 10. model invents ONLY bogus tools: degrade to a text reply, not empty calls
   stubUpstream([
     {
@@ -396,6 +419,25 @@ function chat(body) {
   assert(bud.choices[0].message.content && bud.choices[0].message.content.length > 0, "budget turn empty");
   delete process.env.VENICE_BRIDGE_MAX_TURN_MS;
   console.log("✓ turn budget respected, no runaway");
+
+  // 17. upstream hard-fail mid-turn: the SSE stream must still end with a
+  // finish_reason chunk (clients like opencode hard-fail otherwise) and carry
+  // the error as visible content
+  stubUpstream([
+    {
+      events: [
+        { type: "response.output_item.added", output_index: 0, item: { type: "message" } },
+        { type: "response.failed" },
+      ],
+    },
+  ]);
+  r = await chat({ model: "m", stream: true, messages: [{ role: "user", content: "hello" }] });
+  assert(!(r instanceof Error), "upstream-fail turn threw: " + r);
+  const errBody = r.body();
+  assert(errBody.includes("finish_reason\":\"stop\""), "error stream missing finish_reason stop chunk");
+  assert(errBody.includes("⚠"), "error message not carried as content");
+  assert(errBody.includes("[DONE]"), "error stream missing [DONE]");
+  console.log("✓ upstream failure stream ends with finish_reason + error content");
 
   console.log("\nALL FLOW TESTS PASSED");
   process.exit(0);

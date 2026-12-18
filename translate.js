@@ -362,6 +362,45 @@ function isEmptyAnswer(message) {
 }
 
 /**
+ * Check forwarded tool calls against the schemas the client declared. A call
+ * that names a known tool but omits required arguments (thinking modes make
+ * models do this) would otherwise be executed and fail client-side, leaving
+ * the model to guess what went wrong. Returns problem strings in the same
+ * shape toEnvelope uses for unknown tools.
+ */
+function validateCallArgs(calls, fns) {
+  const problems = [];
+  const schemas = new Map((fns || []).map((t) => [t.function.name, t.function.parameters]));
+  for (const call of calls || []) {
+    const schema = schemas.get(call.function.name);
+    if (!schema || typeof schema !== "object") continue; // unknown or schema-less tool: let it through
+    let args;
+    try {
+      args = typeof call.function.arguments === "string" ? safeJson(call.function.arguments || "{}") : call.function.arguments || {};
+    } catch (e) {
+      args = null;
+    }
+    if (args == null || typeof args !== "object" || Array.isArray(args)) {
+      problems.push(`"${call.function.name}" received malformed JSON arguments`);
+      continue;
+    }
+    const required = Array.isArray(schema.required) ? schema.required : [];
+    const missing = required.filter((k) => {
+      const v = args[k];
+      if (v == null) return true;
+      if (typeof v === "string" && !v.trim()) return true;
+      if (Array.isArray(v) && !v.length) return true;
+      if (typeof v === "object" && !Object.keys(v).length) return true;
+      return false;
+    });
+    if (missing.length) {
+      problems.push(`"${call.function.name}" is missing required argument(s): ${missing.join(", ")}`);
+    }
+  }
+  return problems;
+}
+
+/**
  * Best-effort cleanup for replies that parsed to no envelope: never let tool
  * markup reach the user. Envelope JSON collapses to its content field,
  * fenced tool blocks and native tool-call syntax are removed.
@@ -460,6 +499,7 @@ const PLAIN_EMPTY_REMINDER =
   "(empty reply) Your previous reply contained no text at all. Reply now with a direct answer in plain text.";
 
 module.exports = {
+  validateCallArgs,
   buildVeniceBody,
   withRetryReminder,
   withPlainRetry,

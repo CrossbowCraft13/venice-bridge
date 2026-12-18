@@ -24,6 +24,7 @@ const {
   sanitizeReplyText,
   buildJudgeRequest,
   judgeDecision,
+  validateCallArgs,
   REMINDERS,
 } = require("./translate");
 const { MODELS, resolveModelId } = require("./models");
@@ -375,11 +376,19 @@ class ApiServer {
         const lastRole = last ? last.role : "user";
         let judged = 0;
         let formatRetries = 0;
+        // A tool call that names a known tool but omits required arguments
+        // (thinking modes make models do this) would execute and fail
+        // client-side, leaving the model to guess what went wrong. Validate
+        // against the client's schemas each iteration and treat missing args
+        // as a structural problem so the retry engine asks for them.
+        const fns = (openaiReq.tools || []).filter((t) => t && t.type === "function" && t.function);
 
-        // Up to two extra attempts while the reply is unhelpful. Every trigger
-        // is structural; a reply that ends the turn right after a tool result
-        // is checked by the judge instead. The two budgets are separate.
         for (;;) {
+          const argProblems = validateCallArgs(message.tool_calls, fns).filter((p) => !(message.problems || []).includes(p));
+          if (argProblems.length) {
+            message = { ...message, problems: [...(message.problems || []), ...argProblems] };
+            this.log(`  · ${logTag}: tool call args incomplete (${argProblems.join("; ")})`);
+          }
           let decision = this.shouldRetry(message, lastRole, toolNames, state);
           if (decision.judge) {
             if (judged >= 2) break;
@@ -541,6 +550,11 @@ class ApiServer {
       if (wantsStream) {
         try {
           res.write(`data: ${JSON.stringify({ error: { message: err.message, type: err.status === 401 ? "authentication_error" : "upstream_error", code: err.status || 502 } })}\n\n`);
+          // opencode's SDK hard-fails any stream that ends without a
+          // finish_reason ("stream ended without finish_reason") and drops the
+          // whole step. Close the stream properly and carry the error as
+          // content so it surfaces as a normal reply instead.
+          this.sseChunk(res, this.openAiChunk("venice-" + Date.now(), logTag, { content: "⚠ " + err.message }, "stop"));
           res.write("data: [DONE]\n\n");
           res.end();
         } catch (e) {

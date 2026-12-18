@@ -69,9 +69,49 @@ function mdToHtml(src) {
   const parts = String(src).split(/```(?:\w*\n)?([\s\S]*?)```/g);
   let out = "";
   for (let i = 0; i < parts.length; i++) {
-    if (i % 2 === 0) out += mdInline(parts[i]);
+    if (i % 2 === 0) out += mdBlock(parts[i]);
     else out += `<pre>${parts[i].replace(/\n$/, "")}</pre>`;
   }
+  return out;
+}
+
+function mdBlock(s) {
+  let out = "";
+  let list = null;
+  const closeList = () => {
+    if (!list) return;
+    out += list === "ul" ? "</ul>" : "</ol>";
+    list = null;
+  };
+  for (const raw of String(s).split("\n")) {
+    const h = raw.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/);
+    if (h) {
+      closeList();
+      const lvl = Math.min(h[1].length + 2, 6);
+      out += `<h${lvl} class="md-h">${mdInline(h[2])}</h${lvl}>`;
+      continue;
+    }
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(raw)) {
+      closeList();
+      out += '<hr class="md-hr">';
+      continue;
+    }
+    const ul = raw.match(/^\s*[-*+]\s+(.*)$/);
+    const ol = raw.match(/^\s*\d+[.)]\s+(.*)$/);
+    if (ul || ol) {
+      const want = ul ? "ul" : "ol";
+      if (list !== want) {
+        closeList();
+        out += want === "ul" ? "<ul>" : "<ol>";
+        list = want;
+      }
+      out += `<li>${mdInline((ul || ol)[1])}</li>`;
+      continue;
+    }
+    closeList();
+    out += mdInline(raw) + "\n";
+  }
+  closeList();
   return out;
 }
 
