@@ -22,6 +22,7 @@ const {
   readEnvelope,
   isEmptyAnswer,
   sanitizeReplyText,
+  dedupeDoubledText,
   buildJudgeRequest,
   judgeDecision,
   validateCallArgs,
@@ -502,6 +503,10 @@ class ApiServer {
         total_tokens: 0,
       };
       usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+
+      // guard against the model (or a stream artifact) repeating the whole
+      // answer verbatim — users see "it output it twice"
+      if (!message.tool_calls) message.content = dedupeDoubledText(message.content || "");
 
       if (wantsStream) {
         const id = "venice-" + Date.now();

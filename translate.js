@@ -414,7 +414,9 @@ function sanitizeReplyText(text) {
     if (isEnvelopeShaped(parsed)) {
       out += text.slice(idx, span.start);
       const env = toEnvelope(parsed);
-      if (env.content) out += env.content;
+      // models under envelope pressure sometimes state the answer as prose
+      // first and then repeat it inside the envelope — keep one copy
+      if (env.content && !normWs(out).includes(normWs(env.content))) out += env.content;
       idx = span.end;
     }
   }
@@ -423,6 +425,22 @@ function sanitizeReplyText(text) {
     .replace(/<tool_call[\s\S]*?<\/tool_call>/gi, "")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+const normWs = (s) => (s || "").replace(/\s+/g, " ").trim();
+
+/** Collapse an exact X+sep+X doubling of the whole reply (stream artifact). */
+function dedupeDoubledText(text) {
+  const s = (text || "").trim();
+  if (s.length < 8) return text;
+  for (const sep of ["", "\n", "\n\n"]) {
+    const half = (s.length - sep.length) / 2;
+    if (half <= 0 || !Number.isInteger(half)) continue;
+    const a = s.slice(0, half);
+    const b = s.slice(half + sep.length);
+    if (a === b) return a;
+  }
+  return text;
 }
 
 /** The judge: a second model call deciding whether a reply may end the turn. */
@@ -507,6 +525,7 @@ module.exports = {
   readEnvelope,
   isEmptyAnswer,
   sanitizeReplyText,
+  dedupeDoubledText,
   buildJudgeRequest,
   judgeDecision,
   REMINDERS: {

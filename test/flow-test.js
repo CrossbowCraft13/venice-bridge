@@ -439,6 +439,21 @@ function chat(body) {
   assert(errBody.includes("[DONE]"), "error stream missing [DONE]");
   console.log("✓ upstream failure stream ends with finish_reason + error content");
 
+  // 18. doubled answer: the model (or a stream artifact) repeats the whole
+  // reply verbatim — the user must see it once
+  const ans18 = "Here is the honest read of the project. It is a maker pipeline stuck on device check.";
+  stubUpstream([
+    { events: ["__text"], text: ans18 + ans18 },
+    { events: ["__text"], text: ans18 + ans18 },
+    { events: ["__text"], text: ans18 + ans18 },
+    { events: ["__text"], text: ans18 + ans18 },
+  ]);
+  r = await chat({ model: "m", messages: [{ role: "user", content: "status" }], tools: TOOLS });
+  assert(!(r instanceof Error), "doubled turn threw: " + r);
+  const dbl = JSON.parse(r.body());
+  assert(dbl.choices[0].message.content === ans18, "doubled answer not collapsed: " + JSON.stringify(dbl.choices[0].message.content).slice(0, 120));
+  console.log("✓ doubled answer collapses to a single copy");
+
   console.log("\nALL FLOW TESTS PASSED");
   process.exit(0);
 })().catch((e) => {
